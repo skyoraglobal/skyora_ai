@@ -1,3 +1,4 @@
+
 import { createClient } from '@supabase/supabase-js';
 import './style.css';
 
@@ -767,31 +768,3 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     }
   });
 }
-    app.innerHTML = `<main class="auth-wrap"><section class="panel auth">
-      <div class="brand-mark">S</div><h1>SKYORA GLOBAL</h1>
-      <p class="muted">Travel & Tourism • Business Management</p>
-      <h2>Sign in</h2>
-      <label>Email address</label><input id="email" type="email" autocomplete="username" placeholder="you@example.com">
-      <label>Password</label><input id="password" type="password" autocomplete="current-password" placeholder="Password">
-      <button id="signin" class="primary full">Sign in</button>
-      <button id="signup" class="secondary full">Create account</button>
-      <p id="auth-status">${esc(message)}</p>
-    </section></main>`;
-    document.querySelector('#signin').onclick = async () => {
-      const email = document.querySelector('#email').value.trim();
-      const password = document.querySelector('#password').value;
-      const {error} = await db.auth.signInWithPassword({email,password});
-      if (error) document.querySelector('#auth-status').textContent = error.message;
-    };
-    document.querySelector('#signup').onclick = async () => {
-      const email = document.querySelector('#email').value.trim();
-      const password = document.querySelector('#password').value;
-      if (!email || password.length < 8) {
-        document.querySelector('#auth-status').textContent = 'Enter an email and a password of at least 8 characters.';
-        return;
-      }
-      const {error} = await db.auth.signUp({email,password});
-      document.querySelector('#auth-status').textContent = error ? error.message : 'Account request submitted. Follow your Supabase email-confirmation settings.';
-    };
-  }
-          
