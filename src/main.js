@@ -60,10 +60,10 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       desc: 'Employee records, monthly payroll and payslips' },
     { id: 'inventory', name: 'Inventory', icon: '📦', roles: ['ceo'], placeholder: true,
       desc: 'Items, stock and purchase records (coming soon)' },
-    { id: 'whatsapp', name: 'WhatsApp Service', icon: '💬', roles: ['ceo'], placeholder: true,
-      desc: 'Customer messaging integration (API connection required)' },
-    { id: 'assistant', name: 'AI Business Assistant', icon: '🤖', roles: ['ceo'], placeholder: true,
-      desc: 'AI integration (API connection required)' }
+    { id: 'whatsapp', name: 'WhatsApp Service', icon: '💬', roles: ['ceo', 'accounts', 'sales'],
+      desc: 'Customer ko WhatsApp message (free click-to-chat, koi API nahi)' },
+    { id: 'assistant', name: 'Business Assistant', icon: '🤖', roles: ['ceo', 'accounts'],
+      desc: 'Rule-based business summary (free, koi paid AI API nahi)' }
   ];
 
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
@@ -73,6 +73,38 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
   const fmtPKR = v => 'PKR ' + Number(v || 0).toLocaleString('en-PK', {
     minimumFractionDigits: 2, maximumFractionDigits: 2
   });
+
+  // Phase 3 helpers: CSV export (free, browser download), search, WhatsApp.
+  function downloadCsv(filename, headers, rows) {
+    const cell = v => '"' + String(v ?? '').replaceAll('"', '""') + '"';
+    const csv = '\uFEFF' + [headers, ...rows].map(r => r.map(cell).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  const searchBar = (id, placeholder) =>
+    `<div class="toolbar"><input id="${id}" type="search" placeholder="${esc(placeholder)}"></div>`;
+  function bindSearch(inputId, container) {
+    const input = document.querySelector('#' + inputId);
+    if (!input || !container) return;
+    input.oninput = () => {
+      const q = input.value.trim().toLowerCase();
+      container.querySelectorAll('tbody tr').forEach(tr => {
+        tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    };
+  }
+  // Pakistan number ko wa.me format mein: 03xx -> 923xx, +92 / 92 waisa hi.
+  function waNumber(phone) {
+    let d = String(phone || '').replace(/\D/g, '');
+    if (d.startsWith('0')) d = '92' + d.slice(1);
+    return d;
+  }
+  const waLink = (phone, message) => {
+    const n = waNumber(phone);
+    return n ? `https://wa.me/${n}?text=${encodeURIComponent(message)}` : '';
+  };
 
   let currentUser = null;
   let currentRole = 'sales'; // least privilege until profile is loaded
@@ -261,6 +293,14 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         <div class="welcome-meta"><b>PKR</b><span>Pakistan</span></div>
       </section>
       <div id="kpi-area"><p class="muted">Loading summary…</p></div>
+      <div class="toolbar quick-actions">
+        <button class="primary" data-quick="bookings">+ New booking</button>
+        ${isSales() ? '' : '<button class="secondary" data-quick="payments">Record payment</button>'}
+        <button class="secondary" data-quick="customers">Customers &amp; Suppliers</button>
+        <button class="secondary" data-quick="whatsapp">WhatsApp customer</button>
+        ${isSales() ? '' : '<button class="secondary" data-quick="assistant">Business summary</button>'}
+      </div>
+      <div id="dashboard-extra"><p class="muted">Loading recent bookings…</p></div>
       <div class="section-heading">
         <div><h2>Business modules</h2><p class="muted">Choose a module to open its workspace.</p></div>
       </div>
@@ -279,7 +319,50 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       b.onclick = () => openModule(b.dataset.card);
     });
 
+    document.querySelectorAll('[data-quick]').forEach(b => {
+      b.onclick = () => openModule(b.dataset.quick);
+    });
     loadDashboardKpis();
+    loadDashboardExtra();
+  }
+
+  async function loadDashboardExtra() {
+    const area = document.querySelector('#dashboard-extra');
+    if (!area) return;
+    const stillHere = () => activeModule === 'home' && document.querySelector('#dashboard-extra') === area;
+    await fetchParties();
+    const source = isSales() ? 'skyora_bookings_sales' : 'skyora_bookings';
+    const cols = 'id, booking_ref, service_type, customer_id, passenger_name, status, selling_price, travel_date, created_at' +
+      (isCeo() ? ', supplier_cost' : '');
+    const { data, error } = await db.from(source).select(cols)
+      .order('created_at', { ascending: false }).limit(200);
+    if (!stillHere()) return;
+    if (error) { area.innerHTML = ''; return; }
+    const rows = data || [];
+    const recent = rows.slice(0, 5);
+    let followUps = '';
+    if (!isSales()) {
+      const { data: inv } = await db.from('skyora_invoice_balances')
+        .select('invoice_no, balance, status').gt('balance', 0).limit(200);
+      const unpaid = (inv || []).filter(i => i.status !== 'cancelled');
+      const unpaidTotal = unpaid.reduce((sum, i) => sum + Number(i.balance || 0), 0);
+      const missingCost = isCeo()
+        ? rows.filter(b => b.supplier_cost === null && b.status !== 'cancelled').length : null;
+      followUps = `<section class="panel workspace"><h3>Pending follow-ups</h3>
+        <p>Unpaid / partial invoices: <b>${unpaid.length}</b> — total balance <b>${esc(fmtPKR(unpaidTotal))}</b></p>
+        ${missingCost !== null ? `<p>Supplier cost missing bookings: <b>${missingCost}</b> (margin tab tak provisional hai)</p>` : ''}
+        <p>Pending bookings: <b>${rows.filter(b => b.status === 'pending').length}</b></p></section>`;
+    }
+    area.innerHTML = followUps + `<section class="panel workspace"><h3>Recent bookings</h3>
+      ${recent.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Ref</th><th>Service</th><th>Customer</th><th>Passenger</th><th>Status</th><th>Selling price</th></tr></thead>
+        <tbody>${recent.map(b => `<tr><td>${esc(b.booking_ref || '—')}</td>
+          <td>${esc(serviceLabel(b.service_type))}</td>
+          <td>${esc(partyMap.get(b.customer_id) || '—')}</td>
+          <td>${esc(b.passenger_name || '—')}</td>
+          <td><span class="status-pill">${esc(b.status || '—')}</span></td>
+          <td>${esc(fmtPKR(b.selling_price))}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state">Abhi koi booking nahi.</div>'}</section>`;
   }
 
   function kpiCards(cards) {
@@ -363,8 +446,10 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     if (id === 'customers') return partiesWorkspace();
     if (id === 'banks' || id === 'cash') return financialAccountsWorkspace(id);
     if (id === 'employees') return employeesWorkspace();
+    if (id === 'whatsapp') return whatsappWorkspace();
+    if (id === 'assistant') return assistantWorkspace();
 
-    // CEO-only placeholders (inventory / WhatsApp / AI assistant).
+    // CEO-only placeholder (inventory).
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="module-icon">${m.icon}</div>
@@ -381,7 +466,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
   async function fetchParties() {
     const { data, error } = await db
       .from('skyora_parties')
-      .select('id, display_name, is_customer, is_supplier, is_active')
+      .select('id, display_name, is_customer, is_supplier, is_active, phone')
       .order('display_name')
       .limit(500);
     partyList = error ? [] : (data || []);
@@ -488,6 +573,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
     area.innerHTML = `<h3>Journal Entries (${entries.length})</h3>
+      <div class="toolbar"><button class="secondary" id="journal-csv">Export CSV</button></div>
       <div class="table-wrap"><table>
         <thead><tr><th>Date</th><th>Reference</th><th>Description</th>
         <th>Account</th><th>Debit</th><th>Credit</th></tr></thead>
@@ -503,6 +589,11 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           </tr>`).join('');
         }).join('')}</tbody>
       </table></div>`;
+    area.querySelector('#journal-csv').onclick = () => downloadCsv(
+      'skyora-journal.csv',
+      ['Date', 'Reference', 'Description', 'Account code', 'Account name', 'Debit', 'Credit'],
+      entries.flatMap(e => (linesByEntry.get(e.id) || []).map(l =>
+        [e.entry_date, e.reference || '', e.description || '', l.account_code, l.account_name || '', l.debit, l.credit])));
   }
 
   async function manualJournalForm() {
@@ -724,7 +815,8 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           : Number(r.credit || 0) - Number(r.debit || 0);
         return { ...r, running };
       });
-      body.innerHTML = rows.length ? `<div class="table-wrap"><table>
+      body.innerHTML = rows.length ? `<div class="toolbar"><button class="secondary" id="ledger-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
         <thead><tr><th>Date</th><th>Reference</th><th>Description</th>
         <th>Debit</th><th>Credit</th><th>${isCustomer ? 'Lena (Balance)' : 'Dena (Balance)'}</th></tr></thead>
         <tbody>${rows.map(r => `<tr>
@@ -735,6 +827,11 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           <td>${esc(fmtPKR(r.running))}</td></tr>`).join('')}
         </tbody></table></div>`
         : '<div class="empty-state">Is party ki abhi koi entry nahi.</div>';
+      const csvBtn = body.querySelector('#ledger-csv');
+      if (csvBtn) csvBtn.onclick = () => downloadCsv(
+        (isCustomer ? 'customer' : 'supplier') + '-ledger.csv',
+        ['Date', 'Reference', 'Description', 'Debit', 'Credit', 'Balance'],
+        rows.map(r => [r.entry_date, r.reference || '', r.description || '', r.debit, r.credit, r.running]));
     };
   }
 
@@ -796,10 +893,10 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
 
-    // Sales can view/add parties, but activate/deactivate is CEO/accounts.
+    // Sales can view/add parties, but edit/toggle is CEO/accounts, delete CEO.
     const canToggle = !isSales();
-    area.innerHTML = `
-      <div class="table-wrap">
+    area.innerHTML = searchBar('party-search', 'Search name, code, phone, city…') + `
+      <div class="table-wrap" id="party-table">
         <table>
           <thead>
             <tr>
@@ -816,10 +913,12 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
                 <td>${esc(p.phone || '—')}</td>
                 <td>${esc(p.city || '—')}</td>
                 <td>${p.is_active ? 'Active' : 'Inactive'}</td>
-                ${canToggle ? `<td>
+                ${canToggle ? `<td class="row-actions">
+                  <button class="secondary" data-party-edit="${esc(p.id)}">Edit</button>
                   <button class="secondary" data-party-toggle="${esc(p.id)}" data-active="${p.is_active}">
                     ${p.is_active ? 'Deactivate' : 'Activate'}
                   </button>
+                  ${isCeo() ? `<button class="secondary danger" data-party-delete="${esc(p.id)}">Delete</button>` : ''}
                 </td>` : ''}
               </tr>
             `).join('')}
@@ -827,6 +926,19 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         </table>
       </div>`;
 
+    bindSearch('party-search', area.querySelector('#party-table'));
+    area.querySelectorAll('[data-party-edit]').forEach(btn => {
+      btn.onclick = () => partyForm(data.find(x => String(x.id) === btn.dataset.partyEdit));
+    });
+    area.querySelectorAll('[data-party-delete]').forEach(btn => {
+      btn.onclick = async () => {
+        const party = data.find(x => String(x.id) === btn.dataset.partyDelete);
+        if (!confirm(`Delete party "${party?.display_name || ''}"? Booking/payment linked ho to delete nahi hoga.`)) return;
+        const { error } = await db.from('skyora_parties').delete().eq('id', btn.dataset.partyDelete);
+        if (error) { setStatus(error.message, true); return; }
+        setStatus('Party deleted.'); loadParties();
+      };
+    });
     area.querySelectorAll('[data-party-toggle]').forEach(btn => {
       btn.onclick = async () => {
         const active = btn.dataset.active === 'true';
@@ -846,36 +958,36 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     });
   }
 
-  function partyForm() {
+  function partyForm(existing = null) {
     const area = document.querySelector('#party-form');
 
     area.innerHTML = `
       <form id="party-entry" class="record-form">
-        <h3>Add customer / supplier</h3>
+        <h3>${existing ? 'Edit' : 'Add'} customer / supplier</h3>
         <div class="form-grid">
-          <label>Party code<input name="party_code" required maxlength="40" placeholder="PTY-001"></label>
-          <label>Display name<input name="display_name" required maxlength="180" placeholder="Customer or supplier name"></label>
-          <label>Legal name<input name="legal_name" maxlength="180"></label>
+          <label>Party code<input name="party_code" value="${esc(existing?.party_code || '')}" required maxlength="40" placeholder="PTY-001"></label>
+          <label>Display name<input name="display_name" value="${esc(existing?.display_name || '')}" required maxlength="180" placeholder="Customer or supplier name"></label>
+          <label>Legal name<input name="legal_name" value="${esc(existing?.legal_name || '')}" maxlength="180"></label>
           <label>Party type
             <select name="party_kind">
               <option value="individual">Individual</option>
               <option value="company">Company</option>
             </select>
           </label>
-          <label>Phone<input name="phone" maxlength="40"></label>
-          <label>Email<input name="email" type="email" maxlength="180"></label>
-          <label>Tax number<input name="tax_number" maxlength="80"></label>
-          <label>Country code<input name="country_code" value="PK" maxlength="2"></label>
-          <label>City<input name="city" maxlength="100"></label>
+          <label>Phone<input name="phone" value="${esc(existing?.phone || '')}" maxlength="40"></label>
+          <label>Email<input name="email" value="${esc(existing?.email || '')}" type="email" maxlength="180"></label>
+          <label>Tax number<input name="tax_number" value="${esc(existing?.tax_number || '')}" maxlength="80"></label>
+          <label>Country code<input name="country_code" value="${esc(existing?.country_code || 'PK')}" maxlength="2"></label>
+          <label>City<input name="city" value="${esc(existing?.city || '')}" maxlength="100"></label>
         </div>
-        <label>Address<textarea name="address" rows="2"></textarea></label>
-        <label>Notes<textarea name="notes" rows="2"></textarea></label>
+        <label>Address<textarea name="address" rows="2">${esc(existing?.address || '')}</textarea></label>
+        <label>Notes<textarea name="notes" rows="2">${esc(existing?.notes || '')}</textarea></label>
         <div class="form-grid">
-          <label><input type="checkbox" name="is_customer" checked> Customer</label>
-          <label><input type="checkbox" name="is_supplier"> Supplier</label>
+          <label><input type="checkbox" name="is_customer" ${!existing || existing.is_customer ? 'checked' : ''}> Customer</label>
+          <label><input type="checkbox" name="is_supplier" ${existing?.is_supplier ? 'checked' : ''}> Supplier</label>
         </div>
         <div class="form-actions">
-          <button class="primary" type="submit">Save party</button>
+          <button class="primary" type="submit">${existing ? 'Update party' : 'Save party'}</button>
           <button class="secondary" type="button" id="cancel-party">Cancel</button>
         </div>
         <p id="party-status"></p>
@@ -917,7 +1029,9 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
       status.textContent = 'Saving…';
 
-      const { error } = await db.from('skyora_parties').insert(payload);
+      const { error } = existing
+        ? await db.from('skyora_parties').update(payload).eq('id', existing.id)
+        : await db.from('skyora_parties').insert(payload);
 
       if (error) {
         status.textContent = error.message;
@@ -925,7 +1039,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       }
 
       area.innerHTML = '';
-      setStatus('Party saved.');
+      setStatus(existing ? 'Party updated.' : 'Party saved.');
       loadParties();
     };
   }
@@ -1176,13 +1290,17 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     }
 
     bookingCache = data || [];
+    const toolbar = `<div class="toolbar">
+        <input id="booking-search" type="search" placeholder="Search ref, customer, passenger, route, status…">
+        <button class="secondary" id="booking-csv" type="button">Export CSV</button>
+      </div>`;
     if (!bookingCache.length) {
-      area.innerHTML = '<div class="empty-state">No bookings yet for this filter. Use “Add booking” to create one.</div>';
+      area.innerHTML = toolbar + '<div class="empty-state">No bookings yet for this filter. Use “Add booking” to create one.</div>';
       return;
     }
 
-    area.innerHTML = `
-      <div class="table-wrap">
+    area.innerHTML = toolbar + `
+      <div class="table-wrap" id="booking-table">
         <table>
           <thead>
             <tr>
@@ -1205,16 +1323,107 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
                 <td><span class="status-pill">${esc(b.status || '—')}</span></td>
                 <td>${esc(fmtPKR(b.selling_price))}</td>
                 ${isCeo() ? `<td>${esc(fmtPKR(b.supplier_cost))}</td><td>${esc(fmtPKR(b.margin))}</td>` : ''}
-                <td><button class="secondary" data-invoice="${i}">Invoice</button></td>
+                <td class="row-actions">
+                  <button class="secondary" data-invoice="${i}">Invoice</button>
+                  ${!isSales() ? `<button class="secondary" data-booking-edit="${i}">Edit</button>` : ''}
+                  ${!isSales() && b.status !== 'cancelled' ? `<button class="secondary" data-booking-cancel="${i}">Cancel</button>` : ''}
+                  ${isCeo() ? `<button class="secondary danger" data-booking-delete="${i}">Delete</button>` : ''}
+                </td>
               </tr>
             `).join('')}
           </tbody>
         </table>
       </div>`;
 
+    bindSearch('booking-search', area.querySelector('#booking-table'));
+    const csvBtn = area.querySelector('#booking-csv');
+    if (csvBtn) csvBtn.onclick = () => downloadCsv('skyora-bookings.csv',
+      ['Ref', 'Service', 'Customer', 'Supplier', 'Passenger', 'Route/Package', 'PNR', 'Travel date', 'Return date', 'Status', 'Selling price',
+       ...(isCeo() ? ['Supplier cost', 'Margin'] : [])],
+      bookingCache.map(b => [b.booking_ref, serviceLabel(b.service_type),
+        partyMap.get(b.customer_id) || '', partyMap.get(b.supplier_id) || '',
+        b.passenger_name || '', b.route_or_package || '', b.pnr_or_reference || '',
+        b.travel_date || '', b.return_date || '', b.status, b.selling_price,
+        ...(isCeo() ? [b.supplier_cost ?? '', b.margin ?? ''] : [])]));
     area.querySelectorAll('[data-invoice]').forEach(btn => {
       btn.onclick = () => openInvoice(bookingCache[Number(btn.dataset.invoice)]);
     });
+    area.querySelectorAll('[data-booking-edit]').forEach(btn => {
+      btn.onclick = () => bookingEditForm(bookingCache[Number(btn.dataset.bookingEdit)]);
+    });
+    area.querySelectorAll('[data-booking-cancel]').forEach(btn => {
+      btn.onclick = async () => {
+        const b = bookingCache[Number(btn.dataset.bookingCancel)];
+        if (!confirm(`Booking ${b.booking_ref || ''} cancel karein? Journal entry bhi hat jayegi.`)) return;
+        const { error } = await db.from('skyora_bookings')
+          .update({ status: 'cancelled' }).eq('id', b.id);
+        if (error) { setStatus(error.message, true); return; }
+        setStatus('Booking cancelled.'); loadBookings();
+      };
+    });
+    area.querySelectorAll('[data-booking-delete]').forEach(btn => {
+      btn.onclick = async () => {
+        const b = bookingCache[Number(btn.dataset.bookingDelete)];
+        if (!confirm(`Booking ${b.booking_ref || ''} hamesha ke liye delete karein? Payment/invoice linked ho to delete nahi hoga.`)) return;
+        const { error } = await db.from('skyora_bookings').delete().eq('id', b.id);
+        if (error) { setStatus(error.message, true); return; }
+        setStatus('Booking deleted.'); loadBookings();
+      };
+    });
+  }
+
+  // Edit booking: CEO/accounts only (RLS bhi yehi kehta hai; sales ko direct
+  // update access nahi). Supplier cost CEO/accounts, margin sirf CEO ko dikhta.
+  function bookingEditForm(b) {
+    if (!b || isSales()) return;
+    const area = document.querySelector('#booking-form');
+    area.innerHTML = `
+      <form id="booking-edit" class="record-form">
+        <h3>Edit booking ${esc(b.booking_ref || '')}</h3>
+        <div class="form-grid">
+          <label>Status<select name="status">
+            ${[...BOOKING_STATUSES, 'approved', 'draft'].map(s =>
+              `<option value="${esc(s)}" ${b.status === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+          </select></label>
+          <label>Passenger name<input name="passenger_name" maxlength="180" value="${esc(b.passenger_name || '')}"></label>
+          <label>Route / Package<input name="route_or_package" maxlength="240" value="${esc(b.route_or_package || '')}"></label>
+          <label>PNR / Reference<input name="pnr_or_reference" maxlength="80" value="${esc(b.pnr_or_reference || '')}"></label>
+          <label>Travel date<input name="travel_date" type="date" value="${esc(b.travel_date || '')}"></label>
+          <label>Return date<input name="return_date" type="date" value="${esc(b.return_date || '')}"></label>
+          <label>Selling price (PKR)<input name="selling_price" type="number" min="0" step="0.01" value="${esc(b.selling_price ?? 0)}" required></label>
+          <label>Supplier cost (PKR)<input name="supplier_cost" type="number" min="0" step="0.01" value="${esc(b.supplier_cost ?? '')}" placeholder="Khali = cost abhi nahi"></label>
+        </div>
+        <label>Notes<textarea name="notes" rows="2" maxlength="2000">${esc(b.notes || '')}</textarea></label>
+        <div class="form-actions">
+          <button class="primary" type="submit">Update booking</button>
+          <button class="secondary" type="button" id="cancel-booking-edit">Cancel</button>
+        </div>
+        <p id="booking-edit-status"></p>
+      </form>`;
+    area.scrollIntoView({ behavior: 'smooth' });
+    document.querySelector('#cancel-booking-edit').onclick = () => { area.innerHTML = ''; };
+    document.querySelector('#booking-edit').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = document.querySelector('#booking-edit-status');
+      const costRaw = String(f.get('supplier_cost') || '').trim();
+      status.textContent = 'Saving…';
+      const { error } = await db.from('skyora_bookings').update({
+        status: String(f.get('status')),
+        passenger_name: String(f.get('passenger_name') || '').trim() || null,
+        route_or_package: String(f.get('route_or_package') || '').trim() || null,
+        pnr_or_reference: String(f.get('pnr_or_reference') || '').trim() || null,
+        travel_date: f.get('travel_date') || null,
+        return_date: f.get('return_date') || null,
+        selling_price: Number(f.get('selling_price') || 0),
+        supplier_cost: costRaw === '' ? null : Number(costRaw),
+        notes: String(f.get('notes') || '').trim() || null
+      }).eq('id', b.id);
+      if (error) { status.textContent = error.message; return; }
+      area.innerHTML = '';
+      setStatus('Booking updated. Journal entry bhi update ho gayi.');
+      loadBookings();
+    };
   }
 
   function bookingForm() {
@@ -1611,9 +1820,12 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     }
 
     const typeLabel = t => (PAYMENT_TYPES.find(([v]) => v === t) || [null, t || '—'])[1];
-    area.innerHTML = `
-      <div class="table-wrap"><table>
-        <thead><tr><th>Date</th><th>Type</th><th>Party</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th></tr></thead>
+    area.innerHTML = `<div class="toolbar">
+        <input id="payment-search" type="search" placeholder="Search type, party, amount, reference…">
+        <button class="secondary" id="payment-csv" type="button">Export CSV</button>
+      </div>
+      <div class="table-wrap" id="payment-table"><table>
+        <thead><tr><th>Date</th><th>Type</th><th>Party</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th>${isCeo() ? '<th>Action</th>' : ''}</tr></thead>
         <tbody>
           ${data.map(p => `<tr>
             <td>${esc(p.payment_date || '—')}</td>
@@ -1623,9 +1835,23 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
             <td>${esc(p.method || '—')}</td>
             <td>${esc(p.reference || '—')}</td>
             <td>${esc(p.notes || '—')}</td>
+            ${isCeo() ? `<td><button class="secondary danger" data-payment-delete="${esc(p.id)}">Delete</button></td>` : ''}
           </tr>`).join('')}
         </tbody>
       </table></div>`;
+    bindSearch('payment-search', area.querySelector('#payment-table'));
+    area.querySelector('#payment-csv').onclick = () => downloadCsv('skyora-payments.csv',
+      ['Date', 'Type', 'Party', 'Amount', 'Method', 'Reference', 'Notes'],
+      data.map(p => [p.payment_date, typeLabel(p.payment_type), partyMap.get(p.party_id) || '',
+        p.amount, p.method, p.reference || '', p.notes || '']));
+    area.querySelectorAll('[data-payment-delete]').forEach(btn => {
+      btn.onclick = async () => {
+        if (!confirm('Ye payment delete karein? Journal entry bhi hat jayegi.')) return;
+        const { error } = await db.from('skyora_payments').delete().eq('id', btn.dataset.paymentDelete);
+        if (error) { setStatus(error.message, true); return; }
+        setStatus('Payment deleted.'); loadPayments();
+      };
+    });
   }
 
   async function loadExpenses() {
@@ -1730,9 +1956,9 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
 
-    area.innerHTML = `
-      <div class="table-wrap"><table>
-        <thead><tr><th>Code</th><th>Name</th><th>Role / Title</th><th>Phone</th><th>Monthly salary</th><th>Join date</th><th>Status</th></tr></thead>
+    area.innerHTML = searchBar('employee-search', 'Search code, name, title, phone…') + `
+      <div class="table-wrap" id="employee-table"><table>
+        <thead><tr><th>Code</th><th>Name</th><th>Role / Title</th><th>Phone</th><th>Monthly salary</th><th>Join date</th><th>Status</th>${isCeo() ? '<th>Action</th>' : ''}</tr></thead>
         <tbody>
           ${employeeCache.map(e => `<tr>
             <td>${esc(empCode(e))}</td>
@@ -1742,9 +1968,19 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
             <td>${esc(fmtPKR(empSalary(e)))}</td>
             <td>${esc(empJoin(e))}</td>
             <td><span class="status-pill">${esc(e.status || (e.is_active === false ? 'inactive' : 'active'))}</span></td>
+            ${isCeo() ? `<td><button class="secondary danger" data-employee-delete="${esc(e.id)}">Delete</button></td>` : ''}
           </tr>`).join('')}
         </tbody>
       </table></div>`;
+    bindSearch('employee-search', area.querySelector('#employee-table'));
+    area.querySelectorAll('[data-employee-delete]').forEach(btn => {
+      btn.onclick = async () => {
+        if (!confirm('Ye employee delete karein? Payroll linked ho to delete nahi hoga.')) return;
+        const { error } = await db.from('skyora_employees').delete().eq('id', btn.dataset.employeeDelete);
+        if (error) { setStatus(error.message, true); return; }
+        setStatus('Employee deleted.'); loadEmployees();
+      };
+    });
   }
 
   function employeeForm() {
@@ -2052,7 +2288,8 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
     const all = SERVICE_TYPES.map(([v]) => v);
     area.innerHTML = `
-      <p class="muted">Month: ${esc(month)}</p>
+      <div class="toolbar"><span class="muted">Month: ${esc(month)}</span>
+        <button class="secondary" id="report-csv" type="button">Export CSV</button></div>
       <div class="table-wrap"><table>
         <thead><tr>
           <th>Service</th><th>Bookings</th><th>Sales</th>
@@ -2071,6 +2308,14 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           ${line('TOTAL', sum(all), 'report-total')}
         </tbody>
       </table></div>`;
+    area.querySelector('#report-csv').onclick = () => downloadCsv(
+      `skyora-monthly-report-${month}.csv`,
+      ['Service', 'Bookings', 'Sales', ...(isCeo() ? ['Supplier cost', 'Margin', 'Receipts'] : [])],
+      SERVICE_TYPES.map(([v, label]) => {
+        const r = get(v);
+        return [label, r.bookings_count, r.sales_total,
+          ...(isCeo() ? [r.cost_total, r.margin_total, r.receipts_total] : [])];
+      }));
   }
 
   // ---- Generic read-only table (finance reports) -------------------------
@@ -2101,6 +2346,159 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           </tbody>
         </table>
       </div>`;
+  }
+
+
+  // ---- WhatsApp click-to-chat (free, no API) ------------------------------
+  // wa.me link khulta hai, message pehle se likha hota hai, bhejna user khud
+  // WhatsApp mein dabata hai. Koi paid API / number nahi chahiye.
+  async function whatsappWorkspace() {
+    document.querySelector('#content').innerHTML = `
+      <section class="panel workspace">
+        <div class="workspace-head">
+          <div>
+            <span class="eyebrow">WHATSAPP</span>
+            <h2>WhatsApp Service</h2>
+            <p class="muted">Free click-to-chat — customer select karein, message ready milega,
+            WhatsApp khul jayega aur bhejna aap khud dabayenge. Koi paid API nahi.</p>
+          </div>
+        </div>
+        <div id="wa-area"><p class="muted">Loading customers…</p></div>
+      </section>`;
+    await fetchParties();
+    if (activeModule !== 'whatsapp') return;
+    const customers = partyList.filter(x => x.is_customer);
+    const source = isSales() ? 'skyora_bookings_sales' : 'skyora_bookings';
+    const { data: bookings } = await db.from(source)
+      .select('id, booking_ref, service_type, customer_id, passenger_name, route_or_package, travel_date, status, selling_price')
+      .order('created_at', { ascending: false }).limit(100);
+    if (activeModule !== 'whatsapp') return;
+    const area = document.querySelector('#wa-area');
+    const bookingRows = bookings || [];
+    area.innerHTML = `
+      <form id="wa-form" class="record-form">
+        <div class="form-grid">
+          <label>Customer<select name="customer_id" required>
+            <option value="">— Select customer —</option>
+            ${customers.map(c => `<option value="${esc(c.id)}">${esc(c.display_name)}${c.phone ? ' — ' + esc(c.phone) : ' (phone nahi)'}</option>`).join('')}
+          </select></label>
+          <label>Booking (optional)<select name="booking_id">
+            <option value="">— General message —</option>
+            ${bookingRows.map(b => `<option value="${esc(b.id)}">${esc(b.booking_ref || 'Booking')} — ${esc(b.passenger_name || '')} (${esc(serviceLabel(b.service_type))})</option>`).join('')}
+          </select></label>
+          <label>Template<select name="template">
+            <option value="booking">Booking confirmation</option>
+            <option value="invoice">Invoice / payment reminder</option>
+            <option value="general">General salaam</option>
+          </select></label>
+        </div>
+        <label>Message<textarea name="message" rows="6"></textarea></label>
+        <div class="form-actions">
+          <button class="secondary" type="button" id="wa-refresh">Message dobara banayein</button>
+          <a class="primary wa-send" id="wa-send" href="#" target="_blank" rel="noopener">WhatsApp par bhejein</a>
+        </div>
+        <p id="wa-status" class="muted"></p>
+      </form>`;
+    const form = area.querySelector('#wa-form');
+    const buildMessage = () => {
+      const f = new FormData(form);
+      const customer = customers.find(c => String(c.id) === String(f.get('customer_id')));
+      const booking = bookingRows.find(b => String(b.id) === String(f.get('booking_id')));
+      const name = customer?.display_name || 'Customer';
+      const tpl = String(f.get('template'));
+      let msg;
+      if (tpl === 'invoice' && booking) {
+        msg = `Assalam-o-Alaikum ${name},\n\nSkyora Global se aapki booking ${booking.booking_ref || ''} (${serviceLabel(booking.service_type)}) ka total ${fmtPKR(booking.selling_price)} hai.\nMeherbani karke payment confirm kar dein, taake hum aapka kaam aage barha saken.\n\nShukriya,\nSkyora Global Travel & Tourism`;
+      } else if (tpl === 'booking' && booking) {
+        msg = `Assalam-o-Alaikum ${name},\n\nAapki booking confirm hai:\nRef: ${booking.booking_ref || '—'}\nService: ${serviceLabel(booking.service_type)}\nPassenger: ${booking.passenger_name || '—'}${booking.route_or_package ? `\nRoute/Package: ${booking.route_or_package}` : ''}${booking.travel_date ? `\nTravel date: ${booking.travel_date}` : ''}\nTotal: ${fmtPKR(booking.selling_price)}\n\nKoi sawal ho to yahin message kar dein.\nSkyora Global Travel & Tourism`;
+      } else {
+        msg = `Assalam-o-Alaikum ${name},\n\nSkyora Global Travel & Tourism se rabta karne ka shukriya. Tickets, Umrah, tours ya visa ke liye hum hazir hain — bataein hum aapki kya khidmat kar sakte hain?`;
+      }
+      form.querySelector('[name=message]').value = msg;
+      updateLink();
+    };
+    const updateLink = () => {
+      const f = new FormData(form);
+      const customer = customers.find(c => String(c.id) === String(f.get('customer_id')));
+      const link = waLink(customer?.phone, form.querySelector('[name=message]').value);
+      const send = area.querySelector('#wa-send');
+      const status = area.querySelector('#wa-status');
+      if (link) {
+        send.href = link;
+        send.classList.remove('disabled');
+        status.textContent = `Number: +${waNumber(customer.phone)}`;
+      } else {
+        send.removeAttribute('href');
+        send.classList.add('disabled');
+        status.textContent = customer
+          ? 'Is customer ka phone number save nahi hai — Customers & Suppliers mein edit karke phone add karein.'
+          : 'Pehle customer select karein.';
+      }
+    };
+    form.addEventListener('change', buildMessage);
+    form.querySelector('[name=message]').addEventListener('input', updateLink);
+    area.querySelector('#wa-refresh').onclick = buildMessage;
+    buildMessage();
+  }
+
+  // ---- Business Assistant (rule-based, free — paid AI nahi) ---------------
+  async function assistantWorkspace() {
+    document.querySelector('#content').innerHTML = `
+      <section class="panel workspace">
+        <div class="workspace-head">
+          <div>
+            <span class="eyebrow">ASSISTANT</span>
+            <h2>Business Assistant</h2>
+            <p class="muted">Ye summary aapke apne data se rule-based banti hai — free hai,
+            koi paid AI API istemal nahi hoti.</p>
+          </div>
+        </div>
+        <div id="assistant-area"><p class="muted">Summary ban rahi hai…</p></div>
+      </section>`;
+    const area = document.querySelector('#assistant-area');
+    const [kpiRes, reportRes, bookingsRes, invRes] = await Promise.all([
+      db.rpc('skyora_dashboard_kpis'),
+      db.rpc('skyora_monthly_service_report', { p_month: thisMonth() + '-01' }),
+      db.from('skyora_bookings').select('status, selling_price, supplier_cost, created_at').limit(500),
+      db.from('skyora_invoice_balances').select('balance, status').gt('balance', 0).limit(200)
+    ]);
+    if (activeModule !== 'assistant' || !document.querySelector('#assistant-area')) return;
+    if (kpiRes.error) {
+      area.innerHTML = `<div class="notice error">${esc(kpiRes.error.message)}</div>`;
+      return;
+    }
+    const kpi = (Array.isArray(kpiRes.data) ? kpiRes.data[0] : kpiRes.data) || {};
+    const report = reportRes.data || [];
+    const bookings = bookingsRes.data || [];
+    const unpaid = (invRes.data || []).filter(i => i.status !== 'cancelled');
+    const unpaidTotal = unpaid.reduce((sum, i) => sum + Number(i.balance || 0), 0);
+    const topService = [...report].sort((a, b) =>
+      Number(b.sales_total || 0) - Number(a.sales_total || 0))[0];
+    const pending = bookings.filter(b => b.status === 'pending').length;
+    const missingCost = bookings.filter(b =>
+      b.supplier_cost === null && b.status !== 'cancelled').length;
+    const lines = [];
+    lines.push(`Is month sales <b>${esc(fmtPKR(kpi.month_sales))}</b> hain` +
+      (topService && Number(topService.sales_total) > 0
+        ? `, sab se zyada sale <b>${esc(serviceLabel(topService.service_type))}</b> se aayi (${esc(fmtPKR(topService.sales_total))}).`
+        : '.'));
+    if (isCeo()) lines.push(`Month margin <b>${esc(fmtPKR(kpi.month_margin))}</b> hai` +
+      (missingCost ? ` — lekin <b>${missingCost}</b> bookings ka supplier cost abhi missing hai, margin provisional hai.` : '.'));
+    lines.push(`Cash <b>${esc(fmtPKR(kpi.cash_balance))}</b>, bank <b>${esc(fmtPKR(kpi.bank_balance))}</b>.`);
+    lines.push(`Customer se lena (receivables) <b>${esc(fmtPKR(kpi.receivables))}</b>, supplier ko dena (payables) <b>${esc(fmtPKR(kpi.payables))}</b>.`);
+    if (unpaid.length) lines.push(`<b>${unpaid.length}</b> invoices ka balance baaki hai: <b>${esc(fmtPKR(unpaidTotal))}</b> — follow-up karein, WhatsApp module se reminder bhej sakte hain.`);
+    if (pending) lines.push(`<b>${pending}</b> bookings abhi pending hain — confirm ya cancel kar dein.`);
+    if (!unpaid.length && !pending && !missingCost) lines.push('Sab saaf hai — koi pending follow-up nahi. 👍');
+    area.innerHTML = `<div class="assistant-lines">${lines.map(l => `<p>${l}</p>`).join('')}</div>
+      <div class="toolbar quick-actions">
+        <button class="secondary" data-assist="bookings">Bookings dekhein</button>
+        <button class="secondary" data-assist="whatsapp">WhatsApp reminder</button>
+        <button class="secondary" data-assist="reports">Monthly report</button>
+        <button class="secondary" data-assist="finance">Finance</button>
+      </div>`;
+    area.querySelectorAll('[data-assist]').forEach(b => {
+      b.onclick = () => openModule(b.dataset.assist);
+    });
   }
 
   // ---- Boot (guarded against double-render) ------------------------------

@@ -490,3 +490,19 @@ th { background: #f5f7fa; color: #53647a; }
   .invoice-totals { max-width: 100%; }
   th, td { padding: 9px 8px; }
 }
+
+/* ---------- Phase 3: toolbar, search, actions ---------- */
+.toolbar { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; margin: 12px 0; }
+.toolbar input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.quick-actions { margin: 14px 0; }
+.row-actions { white-space: normal; }
+.row-actions button { margin: 2px 2px 2px 0; }
+button.danger { color: #b42318; border-color: #f0c6c0; }
+.wa-send { text-decoration: none; display: inline-block; padding: 10px 16px; border-radius: 10px; }
+.wa-send.disabled { opacity: .45; pointer-events: none; }
+.assistant-lines p { margin: 10px 0; line-height: 1.55; }
+@media (max-width: 560px) {
+  .toolbar input[type="search"], .toolbar button, .quick-actions button { flex: 1 1 100%; }
+  .sheet-card { padding: 14px; }
+  .invoice-brand { font-size: 21px; }
+}
