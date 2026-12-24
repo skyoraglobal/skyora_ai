@@ -395,19 +395,39 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       `<option value="${esc(p.id)}">${esc(p.display_name)}</option>`
     ).join('');
 
-  // ---- Finance & Accounting (CEO / accounts) -----------------------------
+  // ---- Finance & Accounting (CEO / accounts) — Phase 2 -------------------
+  // Journal entries auto-post hoti hain (booking/payment/expense/payroll
+  // triggers). Yahan: journal, manual entry, ledger, trial balance, P&L,
+  // balance sheet, customer/supplier ledger. Sales ko ye module milta hi nahi.
+  let coaCache = [];
+
+  async function fetchCoa() {
+    const { data, error } = await db
+      .from('skyora_chart_of_accounts')
+      .select('*').eq('is_active', true).order('account_code');
+    coaCache = error ? [] : (data || []);
+    return { list: coaCache, error };
+  }
+
+  const finError = (area, error) => {
+    area.innerHTML = `<div class="notice error">${looksLikeMissingSql(error)
+      ? 'Phase 2 SQL abhi run nahi hua — journal/reports database update ke baad chalenge.'
+      : esc(error.message)}</div>`;
+  };
+
   function financeWorkspace() {
-    const links = [
-      ['Chart of Accounts', 'chart_of_accounts'],
-      ['General Journal', 'journal_entries'],
-      ['General Ledger', 'general_ledger'],
-      ['Trial Balance', 'trial_balance'],
-      ['Profit & Loss', 'profit_and_loss'],
-      ['Balance Sheet', 'balance_sheet'],
-      ['Cash Flow', 'cash_flow']
+    const tabs = [
+      ['journal', 'Journal Entries'],
+      ['manual', 'Manual Entry'],
+      ['ledger', 'General Ledger'],
+      ['trial', 'Trial Balance'],
+      ['pl', 'Profit & Loss'],
+      ['bs', 'Balance Sheet'],
+      ['customer', 'Customer Ledger'],
+      ['supplier', 'Supplier Ledger'],
+      ['coa', 'Chart of Accounts']
     ];
-    // CEO profit view is CEO only.
-    if (isCeo()) links.push(['CEO Profit', 'skyora_ceo_profit']);
+    if (isCeo()) tabs.push(['ceoprofit', 'CEO Profit']);
 
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
@@ -415,37 +435,326 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           <div>
             <span class="eyebrow">FINANCE</span>
             <h2>Finance &amp; Accounting</h2>
-            <p class="muted">Existing accounting database objects</p>
+            <p class="muted">Journal entries booking, payment, expense aur payroll se khud banti hain.</p>
           </div>
           <span class="currency-tag">PKR</span>
         </div>
         <div class="report-grid">
-          ${links.map(([label, table]) =>
-            `<button class="report-button" data-report="${esc(table)}">${esc(label)} <span>→</span></button>`
+          ${tabs.map(([id, label]) =>
+            `<button class="report-button" data-fin="${id}">${esc(label)} <span>→</span></button>`
           ).join('')}
         </div>
-        <div id="module-data"></div>
+        <div id="module-data"><p class="muted">Loading journal…</p></div>
       </section>`;
 
-    document.querySelectorAll('[data-report]').forEach(b => {
-      b.onclick = () => loadFinanceReport(b.dataset.report);
+    const open = id => {
+      if (id === 'journal') return loadJournal();
+      if (id === 'manual') return manualJournalForm();
+      if (id === 'ledger') return generalLedgerView();
+      if (id === 'trial') return trialBalanceView();
+      if (id === 'pl') return profitLossView();
+      if (id === 'bs') return balanceSheetView();
+      if (id === 'customer') return partyLedgerView(true);
+      if (id === 'supplier') return partyLedgerView(false);
+      if (id === 'coa') return coaView();
+      if (id === 'ceoprofit') return ceoProfitView();
+    };
+    document.querySelectorAll('[data-fin]').forEach(b => {
+      b.onclick = () => open(b.dataset.fin);
     });
+    loadJournal();
   }
 
-  async function loadFinanceReport(table) {
+  async function loadJournal() {
     const area = document.querySelector('#module-data');
-    area.innerHTML = '<p class="muted">Loading report…</p>';
-
-    const { data, error } = await db.from(table).select('*').limit(200);
-
-    if (error) {
-      area.innerHTML = `<div class="notice error">${looksLikeMissingSql(error)
-        ? esc(SQL_MISSING) : esc(error.message)}</div>`;
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading journal…</p>';
+    const [entriesRes, linesRes] = await Promise.all([
+      db.from('skyora_journal_entries').select('*')
+        .order('entry_date', { ascending: false })
+        .order('created_at', { ascending: false }).limit(200),
+      db.from('skyora_journal_lines').select('*').limit(1000)
+    ]);
+    if (entriesRes.error) return finError(area, entriesRes.error);
+    const entries = entriesRes.data || [];
+    const linesByEntry = new Map();
+    (linesRes.data || []).forEach(l => {
+      if (!linesByEntry.has(l.entry_id)) linesByEntry.set(l.entry_id, []);
+      linesByEntry.get(l.entry_id).push(l);
+    });
+    if (!entries.length) {
+      area.innerHTML = `<div class="empty-state"><h3>Journal Entries</h3>
+        Abhi koi entry nahi. Booking, payment ya expense daalte hi entry khud ban jayegi.</div>`;
       return;
     }
-
-    renderTable(area, table.replaceAll('_', ' '), data || []);
+    area.innerHTML = `<h3>Journal Entries (${entries.length})</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Date</th><th>Reference</th><th>Description</th>
+        <th>Account</th><th>Debit</th><th>Credit</th></tr></thead>
+        <tbody>${entries.map(e => {
+          const lines = linesByEntry.get(e.id) || [];
+          return lines.map((l, i) => `<tr>
+            <td>${i === 0 ? esc(e.entry_date) : ''}</td>
+            <td>${i === 0 ? esc(e.reference || '—') : ''}</td>
+            <td>${i === 0 ? esc(e.description || '') : ''}</td>
+            <td>${esc(l.account_code)} — ${esc(l.account_name || '')}</td>
+            <td>${Number(l.debit) ? esc(fmtPKR(l.debit)) : '—'}</td>
+            <td>${Number(l.credit) ? esc(fmtPKR(l.credit)) : '—'}</td>
+          </tr>`).join('');
+        }).join('')}</tbody>
+      </table></div>`;
   }
+
+  async function manualJournalForm() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    const { error } = await fetchCoa();
+    if (error) return finError(area, error);
+    const accountOptions = coaCache.map(a =>
+      `<option value="${esc(a.account_code)}">${esc(a.account_code)} — ${esc(a.account_name)}</option>`).join('');
+    const lineRow = () => `<div class="form-grid journal-line">
+        <label>Account<select name="account_code">${accountOptions}</select></label>
+        <label>Debit<input name="debit" type="number" min="0" step="0.01" value="0"></label>
+        <label>Credit<input name="credit" type="number" min="0" step="0.01" value="0"></label>
+      </div>`;
+    area.innerHTML = `<h3>Manual Journal Entry</h3>
+      <form id="manual-journal" class="record-form">
+        <div class="form-grid">
+          <label>Date<input name="entry_date" type="date" value="${today()}" required></label>
+          <label>Reference<input name="reference" placeholder="JV-001"></label>
+          <label>Description<input name="description" placeholder="Entry ki tafseel"></label>
+        </div>
+        <div id="journal-lines">${lineRow()}${lineRow()}</div>
+        <p class="muted" id="journal-totals"></p>
+        <button type="button" class="secondary" id="add-line">+ Add line</button>
+        <button type="submit" class="primary">Post entry</button>
+      </form>`;
+    const totals = () => {
+      let d = 0, c = 0;
+      area.querySelectorAll('.journal-line').forEach(row => {
+        d += Number(row.querySelector('[name=debit]').value || 0);
+        c += Number(row.querySelector('[name=credit]').value || 0);
+      });
+      area.querySelector('#journal-totals').textContent =
+        `Total debit ${fmtPKR(d)} · Total credit ${fmtPKR(c)}` +
+        (d === c && d > 0 ? ' · Balanced ✓' : ' · Debit = credit lazmi hai');
+      return { d, c };
+    };
+    area.querySelector('#journal-lines').addEventListener('input', totals);
+    totals();
+    area.querySelector('#add-line').onclick = () => {
+      area.querySelector('#journal-lines')
+        .insertAdjacentHTML('beforeend', lineRow());
+      totals();
+    };
+    area.querySelector('#manual-journal').onsubmit = async ev => {
+      ev.preventDefault();
+      const { d, c } = totals();
+      if (d <= 0 || d !== c) {
+        setStatus('Debit aur credit barabar hona chahiye.', true);
+        return;
+      }
+      const f = new FormData(ev.target);
+      const lines = [...area.querySelectorAll('.journal-line')].map(row => ({
+        account_code: row.querySelector('[name=account_code]').value,
+        debit: Number(row.querySelector('[name=debit]').value || 0),
+        credit: Number(row.querySelector('[name=credit]').value || 0)
+      })).filter(l => l.debit > 0 || l.credit > 0);
+      const { error: rpcError } = await db.rpc('create_manual_journal', {
+        p_entry_date: f.get('entry_date'),
+        p_reference: String(f.get('reference') || '').trim() || null,
+        p_description: String(f.get('description') || '').trim() || null,
+        p_lines: lines
+      });
+      if (rpcError) { setStatus(rpcError.message, true); return; }
+      setStatus('Journal entry post ho gayi.');
+      loadJournal();
+    };
+  }
+
+  async function generalLedgerView() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    const { error } = await fetchCoa();
+    if (error) return finError(area, error);
+    area.innerHTML = `<h3>General Ledger</h3>
+      <div class="form-grid"><label>Account
+        <select id="gl-account">${coaCache.map(a =>
+          `<option value="${esc(a.account_code)}">${esc(a.account_code)} — ${esc(a.account_name)}</option>`).join('')}
+        </select></label></div>
+      <div id="gl-body"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const code = area.querySelector('#gl-account').value;
+      const body = area.querySelector('#gl-body');
+      const { data, error: qError } = await db
+        .from('skyora_general_ledger').select('*')
+        .eq('account_code', code)
+        .order('entry_date').limit(1000);
+      if (qError) return finError(body, qError);
+      let running = 0;
+      const rows = (data || []).map(r => {
+        running += Number(r.debit || 0) - Number(r.credit || 0);
+        return { ...r, running };
+      });
+      body.innerHTML = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Date</th><th>Reference</th><th>Description</th><th>Party</th>
+        <th>Debit</th><th>Credit</th><th>Balance</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(r.entry_date)}</td><td>${esc(r.reference || '—')}</td>
+          <td>${esc(r.description || '')}</td><td>${esc(r.party_name || '—')}</td>
+          <td>${Number(r.debit) ? esc(fmtPKR(r.debit)) : '—'}</td>
+          <td>${Number(r.credit) ? esc(fmtPKR(r.credit)) : '—'}</td>
+          <td>${esc(fmtPKR(r.running))}</td></tr>`).join('')}
+        </tbody></table></div>`
+        : '<div class="empty-state">Is account mein abhi koi entry nahi.</div>';
+    };
+    area.querySelector('#gl-account').onchange = load;
+    load();
+  }
+
+  async function trialBalanceView() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading trial balance…</p>';
+    const { data, error } = await db.from('skyora_trial_balance')
+      .select('*').order('account_code');
+    if (error) return finError(area, error);
+    const rows = data || [];
+    const td = rows.reduce((s, r) => s + Number(r.total_debit || 0), 0);
+    const tc = rows.reduce((s, r) => s + Number(r.total_credit || 0), 0);
+    area.innerHTML = `<h3>Trial Balance</h3>
+      <div class="table-wrap"><table>
+      <thead><tr><th>Code</th><th>Account</th><th>Type</th>
+      <th>Total Debit</th><th>Total Credit</th><th>Balance</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td>${esc(r.account_code)}</td><td>${esc(r.account_name)}</td>
+        <td>${esc(r.account_type)}</td>
+        <td>${esc(fmtPKR(r.total_debit))}</td><td>${esc(fmtPKR(r.total_credit))}</td>
+        <td>${esc(fmtPKR(r.balance))}</td></tr>`).join('')}
+      <tr><td colspan="3"><b>TOTAL</b></td>
+        <td><b>${esc(fmtPKR(td))}</b></td><td><b>${esc(fmtPKR(tc))}</b></td>
+        <td><b>${td === tc ? 'Balanced ✓' : esc(fmtPKR(td - tc))}</b></td></tr>
+      </tbody></table></div>`;
+  }
+
+  async function profitLossView() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    area.innerHTML = `<h3>Profit &amp; Loss</h3>
+      <div class="form-grid"><label>Month
+        <input id="pl-month" type="month" value="${thisMonth()}"></label></div>
+      <div id="pl-body"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const body = area.querySelector('#pl-body');
+      const month = area.querySelector('#pl-month').value || thisMonth();
+      const { data, error } = await db.rpc('skyora_profit_loss',
+        { p_month: `${month}-01` });
+      if (error) return finError(body, error);
+      const rows = data || [];
+      const rev = rows.filter(r => r.account_type === 'revenue')
+        .reduce((s, r) => s + Number(r.amount || 0), 0);
+      const exp = rows.filter(r => r.account_type === 'expense')
+        .reduce((s, r) => s + Number(r.amount || 0), 0);
+      body.innerHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Amount</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(r.account_code)}</td><td>${esc(r.account_name)}</td>
+          <td>${esc(r.account_type)}</td><td>${esc(fmtPKR(r.amount))}</td></tr>`).join('')}
+        <tr><td colspan="3"><b>Total Revenue</b></td><td><b>${esc(fmtPKR(rev))}</b></td></tr>
+        <tr><td colspan="3"><b>Total Expenses</b></td><td><b>${esc(fmtPKR(exp))}</b></td></tr>
+        <tr><td colspan="3"><b>Net Profit / (Loss)</b></td>
+          <td><b>${esc(fmtPKR(rev - exp))}</b></td></tr>
+        </tbody></table></div>`;
+    };
+    area.querySelector('#pl-month').onchange = load;
+    load();
+  }
+
+  async function balanceSheetView() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading balance sheet…</p>';
+    const { data, error } = await db.rpc('skyora_balance_sheet');
+    if (error) return finError(area, error);
+    const rows = data || [];
+    const total = section => rows.filter(r => r.section === section)
+      .reduce((s, r) => s + Number(r.amount || 0), 0);
+    area.innerHTML = `<h3>Balance Sheet</h3>
+      <div class="table-wrap"><table>
+      <thead><tr><th>Section</th><th>Code</th><th>Account</th><th>Amount</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td>${esc(r.section)}</td><td>${esc(r.account_code)}</td>
+        <td>${esc(r.account_name)}</td><td>${esc(fmtPKR(r.amount))}</td></tr>`).join('')}
+      <tr><td colspan="3"><b>Total Assets</b></td>
+        <td><b>${esc(fmtPKR(total('Assets')))}</b></td></tr>
+      <tr><td colspan="3"><b>Total Liabilities + Equity</b></td>
+        <td><b>${esc(fmtPKR(total('Liabilities') + total('Equity')))}</b></td></tr>
+      </tbody></table></div>`;
+  }
+
+  async function partyLedgerView(isCustomer) {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    await fetchParties();
+    const parties = partyList.filter(p =>
+      isCustomer ? p.is_customer : p.is_supplier);
+    area.innerHTML = `<h3>${isCustomer ? 'Customer' : 'Supplier'} Ledger</h3>
+      <div class="form-grid"><label>${isCustomer ? 'Customer' : 'Supplier'}
+        <select id="party-select">
+          <option value="">— Select —</option>
+          ${parties.map(p =>
+            `<option value="${esc(p.id)}">${esc(p.display_name)}</option>`).join('')}
+        </select></label></div>
+      <div id="party-ledger-body">
+        <p class="muted">${parties.length
+          ? 'Party select karein.' : 'Abhi koi party nahi hai.'}</p></div>`;
+    area.querySelector('#party-select').onchange = async ev => {
+      const body = area.querySelector('#party-ledger-body');
+      if (!ev.target.value) { body.innerHTML = ''; return; }
+      body.innerHTML = '<p class="muted">Loading…</p>';
+      const { data, error } = await db.from('skyora_party_ledger')
+        .select('*').eq('party_id', Number(ev.target.value))
+        .eq('account_code', isCustomer ? '1100' : '2000')
+        .order('entry_date').limit(1000);
+      if (error) return finError(body, error);
+      let running = 0;
+      const rows = (data || []).map(r => {
+        running += isCustomer
+          ? Number(r.debit || 0) - Number(r.credit || 0)
+          : Number(r.credit || 0) - Number(r.debit || 0);
+        return { ...r, running };
+      });
+      body.innerHTML = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Date</th><th>Reference</th><th>Description</th>
+        <th>Debit</th><th>Credit</th><th>${isCustomer ? 'Lena (Balance)' : 'Dena (Balance)'}</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(r.entry_date)}</td><td>${esc(r.reference || '—')}</td>
+          <td>${esc(r.description || '')}</td>
+          <td>${Number(r.debit) ? esc(fmtPKR(r.debit)) : '—'}</td>
+          <td>${Number(r.credit) ? esc(fmtPKR(r.credit)) : '—'}</td>
+          <td>${esc(fmtPKR(r.running))}</td></tr>`).join('')}
+        </tbody></table></div>`
+        : '<div class="empty-state">Is party ki abhi koi entry nahi.</div>';
+    };
+  }
+
+  async function coaView() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    const { list, error } = await fetchCoa();
+    if (error) return finError(area, error);
+    renderTable(area, 'Chart of Accounts', list);
+  }
+
+  async function ceoProfitView() {
+    const area = document.querySelector('#module-data');
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading…</p>';
+    const { data, error } = await db.from('skyora_ceo_profit').select('*');
+    if (error) return finError(area, error);
+    renderTable(area, 'CEO Profit', data || []);
+  }
+
 
   // ---- Customers & Suppliers ---------------------------------------------
   function partiesWorkspace() {
