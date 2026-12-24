@@ -20,7 +20,7 @@ if (!url || !key) {
         <button class="secondary" id="signup">Create account</button>
         <p id="status" role="status"></p>
       </section>
-      <section class="panel"><h2>Company setup</h2><p>Skyora Global Travel and Tourism</p><p>Islamabad, Pakistan · Base currency: PKR</p><p>Registration status: Pending confirmation</p></section>
+      <section class="panel"><h2>Company setup</h2><p>Skyora Global Travel and Tourism</p><p>Islamabad, Pakistan · Base currency: PKR</p><p>Registration status: Confirmed</p></section>
     </main>`;
   const status = document.querySelector('#status');
   document.querySelector('#signin').onclick = async () => {
