@@ -548,3 +548,102 @@ tbody tr:hover { background:#fbfcfe; }
   .invoice-head { border-bottom:2px solid #d5ad62; padding-bottom:12px; margin-bottom:16px; }
   .print-sign { break-inside: avoid; }
 }
+
+/* ---------- Phase 5 redesign: date range, HR/CFO, mobile top bar ---------- */
+.date-range {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: end;
+  background: #f8fafc; border: 1px solid #e3e9f1; border-radius: 12px;
+  padding: 12px 14px; margin: 14px 0; max-width: 100%;
+}
+.date-range label { flex: 1 1 150px; min-width: 0; }
+.date-range select, .date-range input { width: 100%; min-width: 0; }
+.date-range .dr-apply { flex: 0 0 auto; }
+
+fieldset.accounts-box {
+  border: 1.5px dashed #c8a35e; border-radius: 12px;
+  padding: 14px; margin: 14px 0; background: #fdfaf3; min-width: 0;
+}
+fieldset.accounts-box legend {
+  font-weight: 800; color: #9a712d; padding: 0 8px; font-size: 13px;
+}
+
+.phase5-note { border-left: 4px solid #d5ad62; }
+.overdue-row td { background: #fdf0ee; color: #8c1d12; font-weight: 650; }
+.coa-heading td { background: #f7f2e7; font-weight: 800; color: #10243d; }
+
+.perm-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: 10px; margin: 10px 0 14px;
+}
+.perm-item {
+  display: flex; align-items: center; gap: 9px;
+  background: #fff; border: 1px solid #dbe3ed; border-radius: 10px; padding: 11px 12px;
+}
+.perm-item input { width: 18px; height: 18px; flex: 0 0 auto; }
+input[type="checkbox"] { accent-color: #173b60; }
+
+.record-form textarea { width: 100%; max-width: 100%; }
+.workspace h3 { margin-top: 28px; color: #10243d; }
+.workspace > h3:first-of-type { margin-top: 18px; }
+
+/* Mobile: sidebar becomes a sticky top bar, nav scrolls horizontally,
+   content full width, nothing overflows. */
+@media (max-width: 950px) {
+  .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .sidebar {
+    position: sticky; top: 0; z-index: 40;
+    flex-direction: row; flex-wrap: wrap; align-items: center;
+    padding: 10px 12px; gap: 8px 14px;
+    box-shadow: 0 4px 16px #10243d33;
+  }
+  .brand { padding: 0; flex: 0 0 auto; }
+  .brand b { font-size: 14px; }
+  .brand small { display: none; }
+  .brand-mark.small { width: 32px; height: 32px; font-size: 16px; border-radius: 10px; }
+  .sidebar nav {
+    display: flex; flex-wrap: nowrap; overflow-x: auto;
+    -webkit-overflow-scrolling: touch; scrollbar-width: none;
+    flex: 1 1 100%; order: 3; padding-bottom: 2px; max-width: 100%;
+  }
+  .sidebar nav::-webkit-scrollbar { display: none; }
+  .nav-item { white-space: nowrap; flex: 0 0 auto; padding: 9px 12px; font-size: 13.5px; }
+  .side-foot { display: none; }
+  .main-area { padding: 16px; min-width: 0; }
+  .report-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 640px) {
+  .form-grid, .module-grid, .report-grid { grid-template-columns: minmax(0, 1fr); }
+  .date-range { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .date-range label:first-child { grid-column: 1 / -1; }
+  .date-range .dr-apply { grid-column: 1 / -1; width: 100%; }
+  .workspace { padding: 15px 13px; border-radius: 13px; }
+  .main-area { padding: 11px; }
+  .topbar h1 { font-size: 21px; }
+  .welcome { padding: 17px; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kpi-card b { font-size: 15.5px; }
+  table { font-size: 12.5px; }
+  th, td { padding: 8px 7px; }
+  .toolbar button, .form-actions button { flex: 1 1 auto; }
+  .record-form { padding: 14px 12px; }
+  button { padding: 11px 13px; }
+  input, select, textarea { font-size: 16px; } /* iOS zoom rokne ke liye */
+  .pay-input { width: 92px; }
+}
+@media (max-width: 380px) {
+  .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .date-range { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* A4 print polish */
+@media print {
+  .date-range, .filter-tabs, .report-grid, .sidebar, .topbar { display: none !important; }
+  .print-doc .invoice-head { margin-bottom: 14px; }
+  .print-body table { width: 100%; }
+  .print-body h3 { font-size: 13pt; margin: 0 0 8px; }
+  .coa-heading td, .report-group td, .report-total td {
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  .overdue-row td { background: #f6e3e0 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

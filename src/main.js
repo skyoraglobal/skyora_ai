@@ -43,27 +43,27 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
   // No generic skyora_records modules anywhere: bookings workspace covers
   // every service type via the service_type filter.
   const modules = [
-    { id: 'bookings', name: 'Bookings', icon: '✈️', roles: ['ceo', 'accounts', 'sales'],
-      desc: 'Tickets, Umrah, tours, visa and corporate bookings in one workspace' },
-    { id: 'payments', name: 'Payments & Expenses', icon: '🧾', roles: ['ceo', 'accounts'],
-      desc: 'Customer receipts, supplier payments and daily expenses' },
-    { id: 'finance', name: 'Finance & Accounting', icon: '💰', roles: ['ceo', 'accounts'],
-      desc: 'Chart of accounts, journals and financial reports' },
-    { id: 'reports', name: 'Monthly Service Report', icon: '📊', roles: ['ceo', 'accounts', 'sales'],
-      desc: 'Month-wise sales by service: tickets, Umrah, tours, visa, corporate' },
+    { id: 'bookings', name: 'Sales', icon: '✈️', roles: ['ceo', 'accounts', 'sales'],
+      desc: 'Sale entry, customer invoice aur sales list (supplier cost sales ko kabhi nahi)' },
+    { id: 'payments', name: 'Accounts', icon: '🧾', roles: ['ceo', 'accounts'],
+      desc: 'Payments & Expenses: customer receipt, supplier invoice/payment, expenses, reconciliation' },
+    { id: 'finance', name: 'Finance', icon: '💰', roles: ['ceo', 'accounts'],
+      desc: 'Journal, ledger, trial balance, P&L, balance sheet (CEO default, permission se grant)' },
+    { id: 'reports', name: 'Reports', icon: '📊', roles: ['ceo', 'accounts', 'sales'],
+      desc: 'Service report, aging, payables due, cashflow, budget vs actual — date range ke saath' },
     { id: 'customers', name: 'Customers & Suppliers', icon: '👥', roles: ['ceo', 'accounts', 'sales'],
       desc: 'Customer and supplier master records' },
     { id: 'banks', name: 'Bank', icon: '🏦', roles: ['ceo', 'accounts'],
       desc: 'Manage company bank accounts' },
     { id: 'cash', name: 'Cash', icon: '💵', roles: ['ceo', 'accounts'],
       desc: 'Manage branch cash accounts' },
-    { id: 'employees', name: 'Employees & Payroll', icon: '🧑‍💼', roles: ['ceo', 'accounts'],
-      desc: 'Employee records, monthly payroll and payslips' },
+    { id: 'employees', name: 'HR & Payroll', icon: '🧑‍💼', roles: ['ceo', 'accounts'],
+      desc: 'Employee records, attendance, leave, advances, payroll aur payslips' },
     { id: 'users', name: 'Users & Roles', icon: '🔐', roles: ['ceo'],
-      desc: 'Employee roles CEO yahan se set karein (account Supabase se banta hai)' },
-    { id: 'whatsapp', name: 'WhatsApp Service', icon: '💬', roles: ['ceo', 'accounts', 'sales'],
+      desc: 'Roles, grantable permissions, approval limits aur period locks — sab CEO ke haath mein' },
+    { id: 'whatsapp', name: 'WhatsApp', icon: '💬', roles: ['ceo', 'accounts', 'sales'],
       desc: 'Customer ko WhatsApp message (free click-to-chat, koi API nahi)' },
-    { id: 'assistant', name: 'Business Assistant', icon: '🤖', roles: ['ceo', 'accounts'],
+    { id: 'assistant', name: 'Assistant', icon: '🤖', roles: ['ceo', 'accounts'],
       desc: 'Rule-based business summary (free, koi paid AI API nahi)' }
   ];
 
@@ -157,13 +157,188 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
   const isSales = () => currentRole === 'sales';
   const visibleModules = () => modules.filter(m => m.roles.includes(currentRole));
   const moduleName = m =>
-    (m.id === 'bookings' && isSales()) ? 'My Bookings' : m.name;
+    (m.id === 'bookings' && isSales()) ? 'My Sales' :
+    (m.id === 'customers' && isSales()) ? 'Customers' :
+    (m.id === 'reports' && isSales()) ? 'My Reports' : m.name;
 
   // Friendly fallback when the Phase 1 SQL has not been run yet.
   const SQL_MISSING = 'Phase 1 SQL abhi run nahi hua — ye feature database update ke baad chalega.';
   const looksLikeMissingSql = err =>
     /does not exist|schema cache|function|relation|not found|PGRST/i
       .test(String(err?.message || err || ''));
+
+
+  // ---- Phase 5 contract helpers (graceful pre-SQL fallback) ---------------
+  const PHASE5_NOTE = 'Phase 5 SQL abhi run nahi hua — ye hissa database update ke baad chalega, baaki system normal hai.';
+  let phase5Ready = null; // null=unknown, true/false after first probe
+  const phase5NoteHtml = () =>
+    `<div class="notice phase5-note">ℹ️ ${esc(PHASE5_NOTE)}</div>`;
+  const isMissingColumn = err =>
+    /column .* does not exist|schema cache|Could not find the .* column/i
+      .test(String(err?.message || err || ''));
+
+  // Insert/update that retries without Phase-5 columns if SQL not run yet.
+  // Returns {error, stripped:boolean}
+  async function insertWithFallback(table, payload, phase5Keys = []) {
+    let res = await db.from(table).insert(payload);
+    if (res.error && phase5Keys.length && (isMissingColumn(res.error) || looksLikeMissingSql(res.error))) {
+      const strip = obj => { const b = { ...obj }; phase5Keys.forEach(k => delete b[k]); return b; };
+      const base = Array.isArray(payload) ? payload.map(strip) : strip(payload);
+      if (JSON.stringify(base) !== JSON.stringify(payload)) {
+        res = await db.from(table).insert(base);
+        return { ...res, stripped: !res.error };
+      }
+    }
+    return { ...res, stripped: false };
+  }
+  async function updateWithFallback(table, payload, matchCol, matchVal, phase5Keys = []) {
+    let res = await db.from(table).update(payload).eq(matchCol, matchVal);
+    if (res.error && phase5Keys.length && (isMissingColumn(res.error) || looksLikeMissingSql(res.error))) {
+      const base = { ...payload };
+      phase5Keys.forEach(k => delete base[k]);
+      if (Object.keys(base).length) {
+        res = await db.from(table).update(base).eq(matchCol, matchVal);
+        return { ...res, stripped: !res.error };
+      }
+      return { error: null, stripped: true }; // only phase5 fields: nothing to save yet
+    }
+    return { ...res, stripped: false };
+  }
+  // RPC with fallback: returns {data, error, usedFallback}
+  async function rpcWithFallback(name, args, fallbackFn) {
+    try {
+      const { data, error } = await db.rpc(name, args);
+      if (!error) { phase5Ready = true; return { data, error: null, usedFallback: false }; }
+      if (looksLikeMissingSql(error)) phase5Ready = false;
+      if (fallbackFn) {
+        const fb = await fallbackFn(error);
+        return { data: fb?.data ?? null, error: fb?.error ?? null, usedFallback: true, rpcError: error };
+      }
+      return { data: null, error, usedFallback: false };
+    } catch (e) {
+      if (fallbackFn) {
+        const fb = await fallbackFn(e);
+        return { data: fb?.data ?? null, error: fb?.error ?? null, usedFallback: true, rpcError: e };
+      }
+      return { data: null, error: e, usedFallback: false };
+    }
+  }
+
+  // Grantable permissions (CEO grants from Users & Roles; default CEO-only).
+  const PERMISSIONS = [
+    ['trial_balance', 'Trial Balance'],
+    ['general_ledger', 'General Ledger'],
+    ['profit_loss', 'Profit & Loss'],
+    ['balance_sheet', 'Balance Sheet'],
+    ['margin_report', 'Margin / CEO Profit']
+  ];
+  const PERM_ALIASES = {
+    trial_balance: ['view_trial_balance', 'view_trial', 'finance_trial_balance'],
+    general_ledger: ['view_general_ledger', 'view_ledger', 'view_gl'],
+    profit_loss: ['view_profit_loss', 'view_pl', 'view_profit'],
+    balance_sheet: ['view_balance_sheet', 'view_bs'],
+    margin_report: ['view_margin','margin', 'view_profit_margin', 'ceo_profit']
+  };
+  let grantedPerms = {};
+  const hasPerm = key => isCeo() || !!grantedPerms[key] ||
+    (PERM_ALIASES[key] || []).some(a => grantedPerms[a]);
+  async function loadPermissions() {
+    grantedPerms = {};
+    if (isCeo() || currentRole === 'none' || isSales()) return; // sales: hamesha sirf apni sales
+    const keys = PERMISSIONS.flatMap(([k]) => [k, ...(PERM_ALIASES[k] || [])]);
+    for (const k of keys) {
+      try {
+        const { data, error } = await db.rpc('has_permission', { p_permission: k });
+        if (error) { phase5Ready = false; return; } // pre-SQL: CEO-only default
+        phase5Ready = true;
+        if (data === true) grantedPerms[k] = true;
+      } catch (_e) { phase5Ready = false; return; }
+    }
+  }
+
+  // ---- Date-range component: This Month / Quarter / Year 2026 / Custom ----
+  let currentRangeLabel = '';
+  function presetRange(preset) {
+    const t = today();
+    const [y, m] = t.split('-').map(Number);
+    const pad = n => String(n).padStart(2, '0');
+    const lastDay = (yy, mm) => new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+    if (preset === 'quarter') {
+      const qStart = Math.floor((m - 1) / 3) * 3 + 1;
+      return { from: `${y}-${pad(qStart)}-01`,
+               to: `${y}-${pad(qStart + 2)}-${pad(lastDay(y, qStart + 2))}` };
+    }
+    if (preset === 'year2026') return { from: '2026-01-01', to: '2026-12-31' };
+    // month (default)
+    return { from: `${y}-${pad(m)}-01`, to: `${y}-${pad(m)}-${pad(lastDay(y, m))}` };
+  }
+  const rangeLabel = r => r ? `${fmtDate(r.from)} – ${fmtDate(r.to)}` : '';
+  function dateRangeHtml(id, defPreset = 'month') {
+    const r = presetRange(defPreset === 'custom' ? 'month' : defPreset);
+    return `<div class="date-range no-print" data-range="${esc(id)}">
+      <label>Period
+        <select class="dr-preset">
+          <option value="month" ${defPreset === 'month' ? 'selected' : ''}>This Month</option>
+          <option value="quarter" ${defPreset === 'quarter' ? 'selected' : ''}>This Quarter</option>
+          <option value="year2026" ${defPreset === 'year2026' ? 'selected' : ''}>Year 2026</option>
+          <option value="custom" ${defPreset === 'custom' ? 'selected' : ''}>Custom</option>
+        </select></label>
+      <label>From<input class="dr-from" type="date" value="${r.from}"></label>
+      <label>To<input class="dr-to" type="date" value="${r.to}"></label>
+      <button type="button" class="secondary dr-apply">Apply</button>
+    </div>`;
+  }
+  // Binds component inside root; onChange(range) fires on preset/apply.
+  // Returns getter () => {from,to,label}.
+  function bindDateRange(root, id, onChange) {
+    const box = root.querySelector(`[data-range="${id}"]`);
+    if (!box) return () => ({ ...presetRange('month'), label: '' });
+    const preset = box.querySelector('.dr-preset');
+    const fromEl = box.querySelector('.dr-from');
+    const toEl = box.querySelector('.dr-to');
+    const get = () => {
+      let from = fromEl.value || presetRange('month').from;
+      let to = toEl.value || presetRange('month').to;
+      if (to < from) [from, to] = [to, from];
+      const r = { from, to, preset: preset.value };
+      r.label = rangeLabel(r);
+      currentRangeLabel = r.label;
+      return r;
+    };
+    preset.onchange = () => {
+      if (preset.value !== 'custom') {
+        const r = presetRange(preset.value);
+        fromEl.value = r.from; toEl.value = r.to;
+      }
+      if (onChange) onChange(get());
+    };
+    box.querySelector('.dr-apply').onclick = () => { preset.value = 'custom'; if (onChange) onChange(get()); };
+    fromEl.onchange = toEl.onchange = () => { preset.value = 'custom'; };
+    get();
+    return get;
+  }
+  const nextDay = d => {
+    const dt = new Date(String(d).slice(0, 10) + 'T00:00:00Z');
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    return dt.toISOString().slice(0, 10);
+  };
+  // Apply range to a supabase query on a date/timestamp column.
+  const applyRange = (q, col, r, isTimestamp = false) => !r ? q
+    : q.gte(col, r.from).lt(col, isTimestamp ? nextDay(r.to) : nextDay(r.to));
+
+  // Expense heads (COA 6010-6070 / 6900)
+  const EXPENSE_HEADS = [
+    ['6010', 'Salaries & Wages'], ['6020', 'Office Rent'], ['6030', 'Utilities'],
+    ['6040', 'Marketing & Advertising'], ['6050', 'Transport & Fuel'],
+    ['6060', 'Communication (phone/internet)'], ['6070', 'Bank Charges'],
+    ['6900', 'Miscellaneous Expenses']
+  ];
+  const expenseHeadOptions = sel => EXPENSE_HEADS.map(([c, n]) =>
+    `<option value="${c}" ${sel === c ? 'selected' : ''}>${c} — ${esc(n)}</option>`).join('');
+  const SERVICE_CODES = { ticket_local: '4010', ticket_international: '4020', umrah: '4030',
+    tour_local: '4040', tour_international: '4050', visa: '4060', corporate: '4070' };
+  const COST_CODES = { ticket_local: '5010', ticket_international: '5020', umrah: '5030',
+    tour_local: '5040', tour_international: '5050', visa: '5060', corporate: '5070' };
 
   function setStatus(message, bad = false) {
     const el = document.querySelector('#status');
@@ -245,6 +420,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       loginRendered = false;
       currentUser = session.user;
       await loadProfile();
+      await loadPermissions();
       if (renderedUserId !== session.user.id) return; // user changed meanwhile
       renderShell();
     } else {
@@ -278,7 +454,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           <header class="topbar">
             <div>
               <span class="eyebrow">BUSINESS MANAGEMENT</span>
-              <h1 id="page-title">Overview</h1>
+              <h1 id="page-title">Dashboard</h1>
             </div>
             <div class="user-area">
               <span id="user-email"></span>
@@ -299,7 +475,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     };
 
     document.querySelector('#nav').innerHTML =
-      `<button class="nav-item selected" data-id="home">⌂ <span>Overview</span></button>` +
+      `<button class="nav-item selected" data-id="home">⌂ <span>Dashboard</span></button>` +
       mods.map(m =>
         `<button class="nav-item" data-id="${m.id}">${m.icon} <span>${esc(moduleName(m))}</span></button>`
       ).join('');
@@ -344,13 +520,13 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       </section>
       <div id="kpi-area"><p class="muted">Loading summary…</p></div>
       <div class="toolbar quick-actions">
-        <button class="primary" data-quick="bookings">+ New booking</button>
-        ${isSales() ? '' : '<button class="secondary" data-quick="payments">Record payment</button>'}
-        <button class="secondary" data-quick="customers">Customers &amp; Suppliers</button>
+        <button class="primary" data-quick="bookings">+ New sale</button>
+        ${isSales() ? '' : '<button class="secondary" data-quick="payments">Accounts: receipt / payment</button>'}
+        <button class="secondary" data-quick="customers">${isSales() ? 'Customers' : 'Customers &amp; Suppliers'}</button>
         <button class="secondary" data-quick="whatsapp">WhatsApp customer</button>
         ${isSales() ? '' : '<button class="secondary" data-quick="assistant">Business summary</button>'}
       </div>
-      <div id="dashboard-extra"><p class="muted">Loading recent bookings…</p></div>
+      <div id="dashboard-extra"><p class="muted">Loading recent sales…</p></div>
       <div class="section-heading">
         <div><h2>Business modules</h2><p class="muted">Choose a module to open its workspace.</p></div>
       </div>
@@ -403,7 +579,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         ${missingCost !== null ? `<p>Supplier cost missing bookings: <b>${missingCost}</b> (margin tab tak provisional hai)</p>` : ''}
         <p>Pending bookings: <b>${rows.filter(b => b.status === 'pending').length}</b></p></section>`;
     }
-    area.innerHTML = followUps + `<section class="panel workspace"><h3>Recent bookings</h3>
+    area.innerHTML = followUps + `<section class="panel workspace"><h3>Recent sales</h3>
       ${recent.length ? `<div class="table-wrap"><table>
         <thead><tr><th>Ref</th><th>Service</th><th>Customer</th><th>Passenger</th><th>Status</th><th>Selling price</th></tr></thead>
         <tbody>${recent.map(b => `<tr><td>${esc(b.booking_ref || '—')}</td>
@@ -555,27 +731,33 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       : esc(error.message)}</div>`;
   };
 
+
   function financeWorkspace() {
+    // Trial/GL/P&L/BS: CEO default; accounts sirf CEO ki di hui permission se.
     const tabs = [
       ['journal', 'Journal Entries'],
       ['manual', 'Manual Entry'],
-      ['ledger', 'General Ledger'],
-      ['trial', 'Trial Balance'],
-      ...(isCeo() ? [['pl', 'Profit & Loss'], ['bs', 'Balance Sheet']] : []),
+      ...(hasPerm('general_ledger') ? [['ledger', 'General Ledger']] : []),
+      ...(hasPerm('trial_balance') ? [['trial', 'Trial Balance']] : []),
+      ...(hasPerm('profit_loss') ? [['pl', 'Profit & Loss']] : []),
+      ...(hasPerm('balance_sheet') ? [['bs', 'Balance Sheet']] : []),
       ['recon', 'Bank/Cash Reconciliation'],
       ['customer', 'Customer Ledger'],
       ['supplier', 'Supplier Ledger'],
-      ['coa', 'Chart of Accounts']
+      ['coa', 'Chart of Accounts'],
+      ['aging', 'Receivables Aging'],
+      ['payables', 'Payables Due'],
+      ['cashflow', 'Cashflow Forecast'],
+      ...(hasPerm('margin_report') ? [['ceoprofit', 'CEO Profit']] : [])
     ];
-    if (isCeo()) tabs.push(['ceoprofit', 'CEO Profit']);
-
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="workspace-head">
           <div>
             <span class="eyebrow">FINANCE</span>
-            <h2>Finance &amp; Accounting</h2>
-            <p class="muted">Journal entries booking, payment, expense aur payroll se khud banti hain.</p>
+            <h2>Finance</h2>
+            <p class="muted">Journal entries booking, payment, expense aur payroll se khud banti hain.
+            ${!isCeo() ? 'Trial Balance / General Ledger / P&amp;L CEO permission se milte hain.' : ''}</p>
           </div>
           <span class="currency-tag">PKR</span>
         </div>
@@ -585,11 +767,11 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           ).join('')}
         </div>
         <div class="toolbar no-print">
-          <button class="secondary" id="fin-print" type="button">🖨 Print current report</button>
+          <button class="secondary" id="fin-print" type="button">🖨 Print current report (A4)</button>
         </div>
         <div id="module-data"><p class="muted">Loading journal…</p></div>
       </section>`;
-
+    const area = () => document.querySelector('#module-data');
     const open = id => {
       if (id === 'journal') return loadJournal();
       if (id === 'manual') return manualJournalForm();
@@ -602,31 +784,42 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       if (id === 'recon') return reconciliationView();
       if (id === 'coa') return coaView();
       if (id === 'ceoprofit') return ceoProfitView();
+      if (id === 'aging') return agingView(area());
+      if (id === 'payables') return payablesDueView(area());
+      if (id === 'cashflow') return cashflowView(area());
     };
-    document.querySelectorAll('[data-fin]').forEach(b => {
-      b.onclick = () => open(b.dataset.fin);
-    });
+    document.querySelectorAll('[data-fin]').forEach(b => { b.onclick = () => open(b.dataset.fin); });
     document.querySelector('#fin-print').onclick = () => {
-      const body = document.querySelector('#module-data');
+      const body = area();
       const heading = body?.querySelector('h3')?.textContent || 'Finance Report';
-      printReport(heading, body ? body.innerHTML : '');
+      const clone = body ? body.cloneNode(true) : null;
+      clone?.querySelectorAll('.no-print,.date-range,.toolbar,button').forEach(el => el.remove());
+      printReport(heading, clone ? clone.innerHTML : '', currentRangeLabel);
     };
     loadJournal();
   }
 
-  async function loadJournal() {
+
+  async function loadJournal(range) {
     const area = document.querySelector('#module-data');
     if (!area) return;
-    area.innerHTML = '<p class="muted">Loading journal…</p>';
-    const entriesRes = await db.from('skyora_journal_entries').select('*')
-      .order('entry_date', { ascending: false })
-      .order('created_at', { ascending: false }).limit(200);
-    if (entriesRes.error) return finError(area, entriesRes.error);
+    if (!range) {
+      area.innerHTML = `<h3>Journal Register</h3>${dateRangeHtml('journal')}<div id="journal-body"><p class="muted">Loading…</p></div>`;
+      const get = bindDateRange(area, 'journal', r => loadJournal(r));
+      range = get();
+    }
+    const body = area.querySelector('#journal-body') || area;
+    body.innerHTML = '<p class="muted">Loading journal…</p>';
+    let q = db.from('skyora_journal_entries').select('*')
+      .order('entry_date', { ascending: false }).order('created_at', { ascending: false }).limit(500);
+    q = applyRange(q, 'entry_date', range);
+    const entriesRes = await q;
+    if (entriesRes.error) return finError(body, entriesRes.error);
     const entryIds = (entriesRes.data || []).map(e => e.id);
     const linesRes = entryIds.length
-      ? await db.from('skyora_journal_lines').select('*').in('entry_id', entryIds).limit(2000)
+      ? await db.from('skyora_journal_lines').select('*').in('entry_id', entryIds).limit(4000)
       : { data: [], error: null };
-    if (linesRes.error) return finError(area, linesRes.error);
+    if (linesRes.error) return finError(body, linesRes.error);
     const entries = entriesRes.data || [];
     const linesByEntry = new Map();
     (linesRes.data || []).forEach(l => {
@@ -634,20 +827,19 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       linesByEntry.get(l.entry_id).push(l);
     });
     if (!entries.length) {
-      area.innerHTML = `<div class="empty-state"><h3>Journal Entries</h3>
-        Abhi koi entry nahi. Booking, payment ya expense daalte hi entry khud ban jayegi.</div>`;
+      body.innerHTML = `<div class="empty-state">Is period (${esc(range.label)}) mein koi journal entry nahi.</div>`;
       return;
     }
-    area.innerHTML = `<h3>Journal Entries (latest ${entries.length})</h3>
-      <div class="toolbar"><button class="secondary" id="journal-csv">Export CSV</button></div>
+    body.innerHTML = `<p class="muted">Period: ${esc(range.label)} · ${entries.length} entries</p>
+      <div class="toolbar no-print"><button class="secondary" id="journal-csv">Export CSV</button></div>
       <div class="table-wrap"><table>
         <thead><tr><th>Date</th><th>Reference</th><th>Description</th>
         <th>Account</th><th>Debit</th><th>Credit</th></tr></thead>
         <tbody>${entries.map(e => {
           const lines = linesByEntry.get(e.id) || [];
           return lines.map((l, i) => `<tr>
-            <td>${i === 0 ? esc(e.entry_date) : ''}</td>
-            <td>${i === 0 ? esc(e.reference || '—') : ''}</td>
+            <td>${i === 0 ? esc(fmtDate(e.entry_date)) : ''}</td>
+            <td>${i === 0 ? esc(e.reference || e.journal_no || '—') : ''}</td>
             <td>${i === 0 ? esc(e.description || '') : ''}</td>
             <td>${esc(l.account_code)} — ${esc(l.account_name || '')}</td>
             <td>${Number(l.debit) ? esc(fmtPKR(l.debit)) : '—'}</td>
@@ -655,7 +847,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           </tr>`).join('');
         }).join('')}</tbody>
       </table></div>`;
-    area.querySelector('#journal-csv').onclick = () => downloadCsv(
+    body.querySelector('#journal-csv').onclick = () => downloadCsv(
       'skyora-journal.csv',
       ['Date', 'Reference', 'Description', 'Account code', 'Account name', 'Debit', 'Credit'],
       entries.flatMap(e => (linesByEntry.get(e.id) || []).map(l =>
@@ -667,7 +859,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     if (!area) return;
     const { error } = await fetchCoa();
     if (error) return finError(area, error);
-    const accountOptions = coaCache.map(a =>
+    const accountOptions = coaCache.filter(a => !a.is_heading).map(a =>
       `<option value="${esc(a.account_code)}">${esc(a.account_code)} — ${esc(a.account_name)}</option>`).join('');
     const lineRow = () => `<div class="form-grid journal-line">
         <label>Account<select name="account_code">${accountOptions}</select></label>
@@ -733,195 +925,318 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     };
   }
 
+
   async function generalLedgerView() {
     const area = document.querySelector('#module-data');
     if (!area) return;
+    if (!hasPerm('general_ledger')) {
+      area.innerHTML = '<div class="notice error">General Ledger CEO permission se milta hai.</div>'; return;
+    }
     const { error } = await fetchCoa();
     if (error) return finError(area, error);
     area.innerHTML = `<h3>General Ledger</h3>
+      ${dateRangeHtml('gl')}
       <div class="form-grid"><label>Account
-        <select id="gl-account">${coaCache.map(a =>
+        <select id="gl-account">${coaCache.filter(a => !a.is_heading).map(a =>
           `<option value="${esc(a.account_code)}">${esc(a.account_code)} — ${esc(a.account_name)}</option>`).join('')}
         </select></label></div>
       <div id="gl-body"><p class="muted">Loading…</p></div>`;
     const load = async () => {
       const code = area.querySelector('#gl-account').value;
+      const range = getRange();
       const body = area.querySelector('#gl-body');
-      const { data, error: qError } = await db
-        .from('skyora_general_ledger').select('*')
-        .eq('account_code', code)
-        .order('entry_date').limit(1000);
+      body.innerHTML = '<p class="muted">Loading…</p>';
+      const { data, error: qError, usedFallback } = await rpcWithFallback(
+        'skyora_general_ledger_range', { p_from: range.from, p_to: range.to, p_code: code },
+        async () => {
+          let q = db.from('skyora_general_ledger').select('*').eq('account_code', code)
+            .order('entry_date').limit(2000);
+          q = applyRange(q, 'entry_date', range);
+          return q;
+        });
       if (qError) return finError(body, qError);
       let running = 0;
       const rows = (data || []).map(r => {
-        running += Number(r.debit || 0) - Number(r.credit || 0);
+        running = r.running_balance !== undefined && r.running_balance !== null
+          ? Number(r.running_balance)
+          : running + Number(r.debit || 0) - Number(r.credit || 0);
         return { ...r, running };
       });
-      body.innerHTML = rows.length ? `<div class="table-wrap"><table>
+      body.innerHTML = (usedFallback ? phase5NoteHtml() : '') +
+        `<p class="muted">Period: ${esc(range.label)} · Account ${esc(code)}</p>` +
+        (rows.length ? `<div class="toolbar no-print"><button class="secondary" id="gl-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
         <thead><tr><th>Date</th><th>Reference</th><th>Description</th><th>Party</th>
         <th>Debit</th><th>Credit</th><th>Balance</th></tr></thead>
         <tbody>${rows.map(r => `<tr>
-          <td>${esc(r.entry_date)}</td><td>${esc(r.reference || '—')}</td>
+          <td>${esc(fmtDate(r.entry_date))}</td><td>${esc(r.reference || '—')}</td>
           <td>${esc(r.description || '')}</td><td>${esc(r.party_name || '—')}</td>
           <td>${Number(r.debit) ? esc(fmtPKR(r.debit)) : '—'}</td>
           <td>${Number(r.credit) ? esc(fmtPKR(r.credit)) : '—'}</td>
           <td>${esc(fmtPKR(r.running))}</td></tr>`).join('')}
         </tbody></table></div>`
-        : '<div class="empty-state">Is account mein abhi koi entry nahi.</div>';
+        : '<div class="empty-state">Is account/period mein koi entry nahi.</div>');
+      const csv = body.querySelector('#gl-csv');
+      if (csv) csv.onclick = () => downloadCsv(`skyora-gl-${code}.csv`,
+        ['Date','Reference','Description','Party','Debit','Credit','Balance'],
+        rows.map(r => [r.entry_date, r.reference || '', r.description || '', r.party_name || '', r.debit, r.credit, r.running]));
     };
+    const getRange = bindDateRange(area, 'gl', () => load());
     area.querySelector('#gl-account').onchange = load;
     load();
   }
 
+
   async function trialBalanceView() {
     const area = document.querySelector('#module-data');
     if (!area) return;
-    area.innerHTML = '<p class="muted">Loading trial balance…</p>';
-    const { data, error } = await db.from('skyora_trial_balance')
-      .select('*').order('account_code');
-    if (error) return finError(area, error);
-    const rows = data || [];
-    const td = rows.reduce((s, r) => s + Number(r.total_debit || 0), 0);
-    const tc = rows.reduce((s, r) => s + Number(r.total_credit || 0), 0);
-    area.innerHTML = `<h3>Trial Balance</h3>
-      <div class="table-wrap"><table>
-      <thead><tr><th>Code</th><th>Account</th><th>Type</th>
-      <th>Total Debit</th><th>Total Credit</th><th>Balance</th></tr></thead>
-      <tbody>${rows.map(r => `<tr>
-        <td>${esc(r.account_code)}</td><td>${esc(r.account_name)}</td>
-        <td>${esc(r.account_type)}</td>
-        <td>${esc(fmtPKR(r.total_debit))}</td><td>${esc(fmtPKR(r.total_credit))}</td>
-        <td>${esc(fmtPKR(r.balance))}</td></tr>`).join('')}
-      <tr><td colspan="3"><b>TOTAL</b></td>
-        <td><b>${esc(fmtPKR(td))}</b></td><td><b>${esc(fmtPKR(tc))}</b></td>
-        <td><b>${td === tc ? 'Balanced ✓' : esc(fmtPKR(td - tc))}</b></td></tr>
-      </tbody></table></div>`;
+    if (!hasPerm('trial_balance')) {
+      area.innerHTML = '<div class="notice error">Trial Balance CEO permission se milta hai.</div>'; return;
+    }
+    area.innerHTML = `<h3>Trial Balance</h3>${dateRangeHtml('trial')}<div id="trial-body"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const range = getRange();
+      const body = area.querySelector('#trial-body');
+      body.innerHTML = '<p class="muted">Loading trial balance…</p>';
+      const { data, error, usedFallback } = await rpcWithFallback(
+        'skyora_trial_balance_range', { p_from: range.from, p_to: range.to },
+        async () => db.from('skyora_trial_balance').select('*').order('account_code'));
+      if (error) return finError(body, error);
+      const rows = (data || []).map(r => ({
+        code: r.account_code ?? r.code, name: r.account_name ?? r.name,
+        type: r.account_type ?? r.type ?? '',
+        debit: Number(r.total_debit ?? r.debit ?? 0),
+        credit: Number(r.total_credit ?? r.credit ?? 0),
+        balance: Number(r.balance ?? (Number(r.total_debit ?? r.debit ?? 0) - Number(r.total_credit ?? r.credit ?? 0)))
+      })).sort((a, b) => String(a.code).localeCompare(String(b.code)));
+      const td = rows.reduce((sum, r) => sum + r.debit, 0);
+      const tc = rows.reduce((sum, r) => sum + r.credit, 0);
+      body.innerHTML = (usedFallback ? phase5NoteHtml() : '') +
+        `<p class="muted">Period: ${esc(range.label)}${usedFallback ? ' (purani report: poora balance)' : ''}</p>
+        <div class="toolbar no-print"><button class="secondary" id="trial-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
+        <thead><tr><th>Code</th><th>Account</th><th>Type</th>
+        <th>Total Debit</th><th>Total Credit</th><th>Balance</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(r.code)}</td><td>${esc(r.name)}</td><td>${esc(r.type)}</td>
+          <td>${esc(fmtPKR(r.debit))}</td><td>${esc(fmtPKR(r.credit))}</td>
+          <td>${esc(fmtPKR(r.balance))}</td></tr>`).join('')}
+        <tr class="report-total"><td colspan="3">TOTAL</td>
+          <td>${esc(fmtPKR(td))}</td><td>${esc(fmtPKR(tc))}</td>
+          <td>${Math.abs(td - tc) < 0.005 ? 'Balanced ✓' : esc(fmtPKR(td - tc))}</td></tr>
+        </tbody></table></div>`;
+      body.querySelector('#trial-csv').onclick = () => downloadCsv('skyora-trial-balance.csv',
+        ['Code','Account','Type','Total Debit','Total Credit','Balance'],
+        rows.map(r => [r.code, r.name, r.type, r.debit, r.credit, r.balance]));
+    };
+    const getRange = bindDateRange(area, 'trial', () => load());
+    load();
   }
+
 
   async function profitLossView() {
     const area = document.querySelector('#module-data');
     if (!area) return;
-    area.innerHTML = `<h3>Profit &amp; Loss</h3>
-      <div class="form-grid"><label>Month
-        <input id="pl-month" type="month" value="${thisMonth()}"></label></div>
-      <div id="pl-body"><p class="muted">Loading…</p></div>`;
+    if (!hasPerm('profit_loss')) {
+      area.innerHTML = '<div class="notice error">Profit &amp; Loss CEO permission se milta hai.</div>'; return;
+    }
+    area.innerHTML = `<h3>Profit &amp; Loss</h3>${dateRangeHtml('pl')}<div id="pl-body"><p class="muted">Loading…</p></div>`;
     const load = async () => {
+      const range = getRange();
       const body = area.querySelector('#pl-body');
-      const month = area.querySelector('#pl-month').value || thisMonth();
-      const { data, error } = await db.rpc('skyora_profit_loss',
-        { p_month: `${month}-01` });
+      body.innerHTML = '<p class="muted">Loading…</p>';
+      const { data, error, usedFallback } = await rpcWithFallback(
+        'skyora_profit_loss_range', { p_from: range.from, p_to: range.to },
+        async () => db.rpc('skyora_profit_loss', { p_month: range.from.slice(0, 7) + '-01' }));
       if (error) return finError(body, error);
-      const rows = data || [];
-      const rev = rows.filter(r => r.account_type === 'revenue')
-        .reduce((s, r) => s + Number(r.amount || 0), 0);
-      const exp = rows.filter(r => r.account_type === 'expense')
-        .reduce((s, r) => s + Number(r.amount || 0), 0);
-      body.innerHTML = `<div class="table-wrap"><table>
+      const rows = (data || []).map(r => ({
+        code: r.account_code ?? r.code, name: r.account_name ?? r.name,
+        type: String(r.account_type ?? r.type ?? r.section ?? '').toLowerCase(),
+        amount: Number(r.amount ?? r.balance ?? 0)
+      }));
+      const isRev = r => /revenue|income|sales/.test(r.type) || /^4/.test(String(r.code));
+      const rev = rows.filter(isRev).reduce((sum, r) => sum + r.amount, 0);
+      const exp = rows.filter(r => !isRev(r)).reduce((sum, r) => sum + r.amount, 0);
+      body.innerHTML = (usedFallback ? phase5NoteHtml() : '') +
+        `<p class="muted">Period: ${esc(range.label)}${usedFallback ? ' (purani report: sirf pehla month)' : ''}</p>
+        <div class="toolbar no-print"><button class="secondary" id="pl-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
         <thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Amount</th></tr></thead>
         <tbody>${rows.map(r => `<tr>
-          <td>${esc(r.account_code)}</td><td>${esc(r.account_name)}</td>
-          <td>${esc(r.account_type)}</td><td>${esc(fmtPKR(r.amount))}</td></tr>`).join('')}
-        <tr><td colspan="3"><b>Total Revenue</b></td><td><b>${esc(fmtPKR(rev))}</b></td></tr>
-        <tr><td colspan="3"><b>Total Expenses</b></td><td><b>${esc(fmtPKR(exp))}</b></td></tr>
-        <tr><td colspan="3"><b>Net Profit / (Loss)</b></td>
-          <td><b>${esc(fmtPKR(rev - exp))}</b></td></tr>
+          <td>${esc(r.code)}</td><td>${esc(r.name)}</td>
+          <td>${esc(r.type)}</td><td>${esc(fmtPKR(r.amount))}</td></tr>`).join('')}
+        <tr class="report-group"><td colspan="3">Total Revenue</td><td>${esc(fmtPKR(rev))}</td></tr>
+        <tr class="report-group"><td colspan="3">Total Cost &amp; Expenses</td><td>${esc(fmtPKR(exp))}</td></tr>
+        <tr class="report-total"><td colspan="3">Net Profit / (Loss)</td><td>${esc(fmtPKR(rev - exp))}</td></tr>
         </tbody></table></div>`;
+      body.querySelector('#pl-csv').onclick = () => downloadCsv('skyora-profit-loss.csv',
+        ['Code','Account','Type','Amount'], rows.map(r => [r.code, r.name, r.type, r.amount]));
     };
-    area.querySelector('#pl-month').onchange = load;
+    const getRange = bindDateRange(area, 'pl', () => load());
     load();
   }
+
 
   async function balanceSheetView() {
     const area = document.querySelector('#module-data');
     if (!area) return;
-    area.innerHTML = '<p class="muted">Loading balance sheet…</p>';
-    const { data, error } = await db.rpc('skyora_balance_sheet');
-    if (error) return finError(area, error);
-    const rows = data || [];
-    const total = section => rows.filter(r => r.section === section)
-      .reduce((s, r) => s + Number(r.amount || 0), 0);
-    area.innerHTML = `<h3>Balance Sheet</h3>
-      <div class="table-wrap"><table>
-      <thead><tr><th>Section</th><th>Code</th><th>Account</th><th>Amount</th></tr></thead>
-      <tbody>${rows.map(r => `<tr>
-        <td>${esc(r.section)}</td><td>${esc(r.account_code)}</td>
-        <td>${esc(r.account_name)}</td><td>${esc(fmtPKR(r.amount))}</td></tr>`).join('')}
-      <tr><td colspan="3"><b>Total Assets</b></td>
-        <td><b>${esc(fmtPKR(total('Assets')))}</b></td></tr>
-      <tr><td colspan="3"><b>Total Liabilities + Equity</b></td>
-        <td><b>${esc(fmtPKR(total('Liabilities') + total('Equity')))}</b></td></tr>
-      </tbody></table></div>`;
+    if (!hasPerm('balance_sheet')) {
+      area.innerHTML = '<div class="notice error">Balance Sheet CEO permission se milti hai.</div>'; return;
+    }
+    area.innerHTML = `<h3>Balance Sheet (as-on date)</h3>${dateRangeHtml('bs')}
+      <p class="muted">As-on date = period ki <b>To</b> date.</p><div id="bs-body"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const range = getRange();
+      const body = area.querySelector('#bs-body');
+      body.innerHTML = '<p class="muted">Loading balance sheet…</p>';
+      const { data, error, usedFallback } = await rpcWithFallback(
+        'skyora_balance_sheet_asof', { p_asof: range.to },
+        async () => db.rpc('skyora_balance_sheet'));
+      if (error) return finError(body, error);
+      const rows = (data || []).map(r => ({
+        section: r.section ?? r.account_type ?? '', code: r.account_code ?? r.code,
+        name: r.account_name ?? r.name, amount: Number(r.amount ?? r.balance ?? 0)
+      }));
+      const total = sec => rows.filter(r => String(r.section).toLowerCase().includes(sec))
+        .reduce((sum, r) => sum + r.amount, 0);
+      body.innerHTML = (usedFallback ? phase5NoteHtml() : '') +
+        `<p class="muted">As on: ${esc(fmtDate(range.to))}${usedFallback ? ' (purani report: aaj ka balance)' : ''}</p>
+        <div class="toolbar no-print"><button class="secondary" id="bs-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
+        <thead><tr><th>Section</th><th>Code</th><th>Account</th><th>Amount</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(r.section)}</td><td>${esc(r.code)}</td>
+          <td>${esc(r.name)}</td><td>${esc(fmtPKR(r.amount))}</td></tr>`).join('')}
+        <tr class="report-group"><td colspan="3">Total Assets</td><td>${esc(fmtPKR(total('asset')))}</td></tr>
+        <tr class="report-total"><td colspan="3">Total Liabilities + Equity</td>
+          <td>${esc(fmtPKR(total('liabilit') + total('equity')))}</td></tr>
+        </tbody></table></div>`;
+      body.querySelector('#bs-csv').onclick = () => downloadCsv('skyora-balance-sheet.csv',
+        ['Section','Code','Account','Amount'], rows.map(r => [r.section, r.code, r.name, r.amount]));
+    };
+    const getRange = bindDateRange(area, 'bs', () => load());
+    load();
   }
+
 
   async function partyLedgerView(isCustomer) {
     const area = document.querySelector('#module-data');
     if (!area) return;
     await fetchParties();
-    const parties = partyList.filter(p =>
-      isCustomer ? p.is_customer : p.is_supplier);
+    const parties = partyList.filter(p => isCustomer ? p.is_customer : p.is_supplier);
     area.innerHTML = `<h3>${isCustomer ? 'Customer' : 'Supplier'} Ledger</h3>
+      ${dateRangeHtml('party-ledger')}
       <div class="form-grid"><label>${isCustomer ? 'Customer' : 'Supplier'}
         <select id="party-select">
           <option value="">— Select —</option>
-          ${parties.map(p =>
-            `<option value="${esc(p.id)}">${esc(p.display_name)}</option>`).join('')}
+          ${parties.map(p => `<option value="${esc(p.id)}">${esc(p.display_name)}</option>`).join('')}
         </select></label></div>
-      <div id="party-ledger-body">
-        <p class="muted">${parties.length
-          ? 'Party select karein.' : 'Abhi koi party nahi hai.'}</p></div>`;
-    area.querySelector('#party-select').onchange = async ev => {
+      <div id="party-ledger-body"><p class="muted">${parties.length ? 'Party select karein.' : 'Abhi koi party nahi hai.'}</p></div>`;
+    const load = async () => {
+      const sel = area.querySelector('#party-select');
       const body = area.querySelector('#party-ledger-body');
-      if (!ev.target.value) { body.innerHTML = ''; return; }
+      if (!sel.value) { body.innerHTML = '<p class="muted">Party select karein.</p>'; return; }
+      const range = getRange();
       body.innerHTML = '<p class="muted">Loading…</p>';
-      const { data, error } = await db.from('skyora_party_ledger')
-        .select('*').eq('party_id', Number(ev.target.value))
-        .eq('account_code', isCustomer ? '1100' : '2000')
-        .order('entry_date').limit(1000);
+      // Phase 5 COA: AR 1100 (customer sub-codes 1101+), AP 2100 (2101+).
+      // Purana code customer 1100 / supplier 2000 tha — dono accept karein.
+      let q = db.from('skyora_party_ledger').select('*')
+        .eq('party_id', Number(sel.value)).order('entry_date').limit(2000);
+      q = applyRange(q, 'entry_date', range);
+      const { data, error } = await q;
       if (error) return finError(body, error);
+      const wanted = isCustomer ? ['1100'] : ['2100', '2000'];
+      const filtered = (data || []).filter(r => {
+        const code = String(r.account_code || '');
+        return isCustomer
+          ? code === '1100' || (code.startsWith('11') && code !== '1100')
+          : wanted.includes(code) || code.startsWith('21');
+      });
+      const useRows = filtered.length ? filtered : (data || []);
       let running = 0;
-      const rows = (data || []).map(r => {
+      const rows = useRows.map(r => {
         running += isCustomer
           ? Number(r.debit || 0) - Number(r.credit || 0)
           : Number(r.credit || 0) - Number(r.debit || 0);
         return { ...r, running };
       });
-      body.innerHTML = rows.length ? `<div class="toolbar"><button class="secondary" id="ledger-csv">Export CSV</button></div>
+      body.innerHTML = `<p class="muted">Period: ${esc(range.label)}</p>` + (rows.length
+        ? `<div class="toolbar no-print"><button class="secondary" id="ledger-csv">Export CSV</button></div>
         <div class="table-wrap"><table>
-        <thead><tr><th>Date</th><th>Reference</th><th>Description</th>
+        <thead><tr><th>Date</th><th>Reference</th><th>Description</th><th>Code</th>
         <th>Debit</th><th>Credit</th><th>${isCustomer ? 'Lena (Balance)' : 'Dena (Balance)'}</th></tr></thead>
         <tbody>${rows.map(r => `<tr>
-          <td>${esc(r.entry_date)}</td><td>${esc(r.reference || '—')}</td>
-          <td>${esc(r.description || '')}</td>
+          <td>${esc(fmtDate(r.entry_date))}</td><td>${esc(r.reference || '—')}</td>
+          <td>${esc(r.description || '')}</td><td>${esc(r.account_code || '')}</td>
           <td>${Number(r.debit) ? esc(fmtPKR(r.debit)) : '—'}</td>
           <td>${Number(r.credit) ? esc(fmtPKR(r.credit)) : '—'}</td>
           <td>${esc(fmtPKR(r.running))}</td></tr>`).join('')}
         </tbody></table></div>`
-        : '<div class="empty-state">Is party ki abhi koi entry nahi.</div>';
+        : '<div class="empty-state">Is party/period ki koi entry nahi.</div>');
       const csvBtn = body.querySelector('#ledger-csv');
       if (csvBtn) csvBtn.onclick = () => downloadCsv(
         (isCustomer ? 'customer' : 'supplier') + '-ledger.csv',
-        ['Date', 'Reference', 'Description', 'Debit', 'Credit', 'Balance'],
-        rows.map(r => [r.entry_date, r.reference || '', r.description || '', r.debit, r.credit, r.running]));
+        ['Date', 'Reference', 'Description', 'Code', 'Debit', 'Credit', 'Balance'],
+        rows.map(r => [r.entry_date, r.reference || '', r.description || '', r.account_code, r.debit, r.credit, r.running]));
     };
+    const getRange = bindDateRange(area, 'party-ledger', () => load());
+    area.querySelector('#party-select').onchange = load;
   }
+
 
   async function coaView() {
     const area = document.querySelector('#module-data');
     if (!area) return;
     const { list, error } = await fetchCoa();
     if (error) return finError(area, error);
-    renderTable(area, 'Chart of Accounts', list);
+    if (!list.length) { area.innerHTML = '<div class="empty-state"><h3>Chart of Accounts</h3>Abhi koi account nahi.</div>'; return; }
+    const byCode = new Map(list.map(a => [String(a.account_code), a]));
+    const depth = a => {
+      let d = 0, cur = a, seen = new Set();
+      while (cur?.parent_code && byCode.has(String(cur.parent_code)) && !seen.has(String(cur.parent_code))) {
+        seen.add(String(cur.parent_code)); d++; cur = byCode.get(String(cur.parent_code));
+      }
+      if (!d && !a.parent_code) {
+        // Fallback indent by code shape (1000 heading, 1010, 1101...)
+        const c = String(a.account_code);
+        d = /000$/.test(c) ? 0 : (/00$/.test(c) ? 1 : 2);
+        if (a.is_heading) d = Math.min(d, 1);
+      }
+      return Math.min(d, 4);
+    };
+    const isHeading = a => a.is_heading === true || /000$/.test(String(a.account_code));
+    const sorted = [...list].sort((x, y) => String(x.account_code).localeCompare(String(y.account_code)));
+    area.innerHTML = `<h3>Chart of Accounts</h3>
+      <p class="muted">Cash 1010 · Bank 1020 · Receivable 1100 · Payable 2100 · Sales 4010–4070 · Cost 5010–5070 · Expenses 6010–6070/6900</p>
+      <div class="toolbar no-print"><button class="secondary" id="coa-csv">Export CSV</button></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Parent</th><th>Linked</th></tr></thead>
+        <tbody>${sorted.map(a => `<tr class="${isHeading(a) ? 'coa-heading' : ''}">
+          <td>${esc(a.account_code)}</td>
+          <td style="padding-left:${10 + depth(a) * 22}px">${isHeading(a) ? '<b>' + esc(a.account_name) + '</b>' : esc(a.account_name)}</td>
+          <td>${esc(a.account_type || '')}${isHeading(a) ? ' (heading)' : ''}</td>
+          <td>${esc(a.parent_code || '—')}</td>
+          <td>${esc(a.service_type ? serviceLabel(a.service_type)
+            : a.party_id ? (partyMap.get(a.party_id) || 'Party #' + a.party_id)
+            : a.employee_id ? 'Employee #' + a.employee_id : '—')}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+    area.querySelector('#coa-csv').onclick = () => downloadCsv('skyora-chart-of-accounts.csv',
+      ['Code','Account','Type','Parent','Heading','Service'],
+      sorted.map(a => [a.account_code, a.account_name, a.account_type, a.parent_code || '', isHeading(a) ? 'yes' : '', a.service_type || '']));
   }
+
 
   async function ceoProfitView() {
     const area = document.querySelector('#module-data');
     if (!area) return;
+    if (!hasPerm('margin_report')) {
+      area.innerHTML = '<div class="notice error">Margin / CEO Profit CEO permission se milta hai.</div>'; return;
+    }
     area.innerHTML = '<p class="muted">Loading…</p>';
     const { data, error } = await db.from('skyora_ceo_profit').select('*');
     if (error) return finError(area, error);
     renderTable(area, 'CEO Profit', data || []);
   }
-
 
   // ---- Customers & Suppliers ---------------------------------------------
   function partiesWorkspace() {
@@ -1301,17 +1616,18 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
   // margin columns). CEO/accounts read skyora_bookings. Creation for every
   // role goes through the create_booking RPC (sales cost ignored server-side).
   let bookingServiceFilter = '';
+  let getSalesRange = null;
 
   async function bookingsWorkspace() {
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="workspace-head">
           <div>
-            <span class="eyebrow">${isSales() ? 'MY SALES' : 'OPERATIONS'}</span>
-            <h2>${isSales() ? 'My Bookings' : 'Bookings'}</h2>
-            <p class="muted">Tickets, Umrah, tours, visa and corporate — sab ek jagah.</p>
+            <span class="eyebrow">${isSales() ? 'MY SALES' : 'SALES'}</span>
+            <h2>${isSales() ? 'My Sales' : 'Sales'}</h2>
+            <p class="muted">Sale entry aur customer invoice yahan. Tickets, Umrah, tours, visa, corporate — sab ek jagah.${isSales() ? ' Supplier cost/margin yahan kabhi nahi dikhta.' : ''}</p>
           </div>
-          <button class="primary" id="add-booking">+ Add booking</button>
+          <button class="primary" id="add-booking">+ New sale</button>
         </div>
         <div class="filter-tabs" id="service-tabs">
           <button class="tab-btn ${bookingServiceFilter === '' ? 'selected' : ''}" data-service="">All services</button>
@@ -1319,8 +1635,9 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
             `<button class="tab-btn ${bookingServiceFilter === v ? 'selected' : ''}" data-service="${esc(v)}">${esc(label)}</button>`
           ).join('')}
         </div>
+        ${dateRangeHtml('sales')}
         <div id="booking-form"></div>
-        <div id="booking-list"><p class="muted">Loading bookings…</p></div>
+        <div id="booking-list"><p class="muted">Loading sales…</p></div>
       </section>`;
 
     document.querySelectorAll('#service-tabs .tab-btn').forEach(b => {
@@ -1333,6 +1650,8 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     });
 
     document.querySelector('#add-booking').onclick = () => bookingForm();
+    const salesRoot = document.querySelector('#content');
+    getSalesRange = bindDateRange(salesRoot, 'sales', () => loadBookings());
 
     await fetchParties(); // customer/supplier name lookup + form selects
     if (activeModule === 'bookings') loadBookings();
@@ -1349,12 +1668,22 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     // Supplier cost CEO/accounts (payable ke liye); margin sirf CEO.
     const cols = isSales() ? baseCols : baseCols + ', supplier_cost' + (isCeo() ? ', margin' : '');
     const source = isSales() ? 'skyora_bookings_sales' : 'skyora_bookings';
-
-    let q = db.from(source).select(cols)
-      .order('created_at', { ascending: false }).limit(200);
-    if (bookingServiceFilter) q = q.eq('service_type', bookingServiceFilter);
-
-    const { data, error } = await q;
+    const range = getSalesRange ? getSalesRange() : null;
+    const runQuery = async (selectCols) => {
+      let q = db.from(source).select(selectCols)
+        .order('created_at', { ascending: false }).limit(500);
+      if (bookingServiceFilter) q = q.eq('service_type', bookingServiceFilter);
+      if (range) q = applyRange(q, 'created_at', range, true);
+      return q;
+    };
+    // Phase 5 columns if available; pre-SQL retry without them.
+    let { data, error } = isSales()
+      ? await runQuery(cols)
+      : await runQuery(cols + ', supplier_invoice_no, supplier_due_date, cancellation_reason');
+    if (error && !isSales() && (isMissingColumn(error) || looksLikeMissingSql(error))) {
+      phase5Ready = false;
+      ({ data, error } = await runQuery(cols));
+    }
     if (!document.querySelector('#booking-list')) return;
 
     if (error) {
@@ -1370,7 +1699,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         <button class="secondary" id="booking-csv" type="button">Export CSV</button>
       </div>`;
     if (!bookingCache.length) {
-      area.innerHTML = toolbar + '<div class="empty-state">No bookings yet for this filter. Use “Add booking” to create one.</div>';
+      area.innerHTML = toolbar + '<div class="empty-state">Is period/filter mein koi sale nahi. “New sale” se entry karein.</div>';
       return;
     }
 
@@ -1383,6 +1712,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
               <th>Route / Package</th><th>Travel date</th><th>Status</th>
               <th>Selling price</th>
               ${isCeo() ? '<th>Supplier cost</th><th>Margin</th>' : ''}
+              ${!isSales() ? '<th>Supplier invoice / due</th>' : ''}
               <th>Action</th>
             </tr>
           </thead>
@@ -1398,6 +1728,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
                 <td><span class="status-pill">${esc(b.status || '—')}</span></td>
                 <td>${esc(fmtPKR(b.selling_price))}</td>
                 ${isCeo() ? `<td>${esc(fmtPKR(b.supplier_cost))}</td><td>${esc(fmtPKR(b.margin))}</td>` : ''}
+                ${!isSales() ? `<td>${esc(b.supplier_invoice_no || '—')}${b.supplier_due_date ? '<br>Due: ' + esc(fmtDate(b.supplier_due_date)) : ''}${b.status === 'cancelled' && b.cancellation_reason ? '<br>Cancel: ' + esc(b.cancellation_reason) : ''}</td>` : ''}
                 <td class="row-actions">
                   <button class="secondary" data-invoice="${i}">Invoice</button>
                   ${!isSales() ? `<button class="secondary" data-booking-edit="${i}">Edit</button>` : ''}
@@ -1429,9 +1760,12 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     area.querySelectorAll('[data-booking-cancel]').forEach(btn => {
       btn.onclick = async () => {
         const b = bookingCache[Number(btn.dataset.bookingCancel)];
-        if (!confirm(`Booking ${b.booking_ref || ''} cancel karein? Journal entry bhi hat jayegi.`)) return;
-        const { error } = await db.from('skyora_bookings')
-          .update({ status: 'cancelled' }).eq('id', b.id);
+        const reason = prompt(`Booking ${b.booking_ref || ''} cancel karne ki wajah likhein (journal entry bhi hat jayegi):`, '');
+        if (reason === null) return;
+        const { error, stripped } = await updateWithFallback('skyora_bookings',
+          { status: 'cancelled', cancellation_reason: reason.trim() || null },
+          'id', b.id, ['cancellation_reason']);
+        if (stripped) setStatus('Booking cancelled. (Cancellation reason Phase 5 SQL ke baad save hoga.)');
         if (error) { setStatus(error.message, true); return; }
         setStatus('Booking cancelled.'); loadBookings();
       };
@@ -1469,6 +1803,9 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           <label>Return date<input name="return_date" type="date" value="${esc(b.return_date || '')}"></label>
           <label>Selling price (PKR)<input name="selling_price" type="number" min="0" step="0.01" value="${esc(b.selling_price ?? 0)}" required></label>
           <label>Supplier cost (PKR)<input name="supplier_cost" type="number" min="0" step="0.01" value="${esc(b.supplier_cost ?? '')}" placeholder="Khali = cost abhi nahi"></label>
+          <label>Supplier invoice no<input name="supplier_invoice_no" maxlength="80" value="${esc(b.supplier_invoice_no || '')}"></label>
+          <label>Supplier due date<input name="supplier_due_date" type="date" value="${esc(b.supplier_due_date || '')}"></label>
+          <label>Cancellation reason<input name="cancellation_reason" maxlength="240" value="${esc(b.cancellation_reason || '')}"></label>
         </div>
         <label>Notes<textarea name="notes" rows="2" maxlength="2000">${esc(b.notes || '')}</textarea></label>
         <div class="form-actions">
@@ -1491,7 +1828,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       if (costRaw !== '' && Number(costRaw) > 0 && !f.get('supplier_id')) { status.textContent = 'Supplier cost hai to supplier select karein.'; return; }
       if (f.get('travel_date') && f.get('return_date') && f.get('return_date') < f.get('travel_date')) { status.textContent = 'Return date travel date se pehle nahi ho sakti.'; return; }
       status.textContent = 'Saving…';
-      const { error } = await db.from('skyora_bookings').update({
+      const { error, stripped } = await updateWithFallback('skyora_bookings', {
         customer_id: Number(f.get('customer_id')) || null,
         supplier_id: Number(f.get('supplier_id')) || null,
         status: String(f.get('status')),
@@ -1502,8 +1839,12 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         return_date: f.get('return_date') || null,
         selling_price: sell,
         supplier_cost: costRaw === '' ? null : Number(costRaw),
+        supplier_invoice_no: String(f.get('supplier_invoice_no') || '').trim() || null,
+        supplier_due_date: f.get('supplier_due_date') || null,
+        cancellation_reason: String(f.get('cancellation_reason') || '').trim() || null,
         notes: String(f.get('notes') || '').trim() || null
-      }).eq('id', b.id);
+      }, 'id', b.id, ['supplier_invoice_no', 'supplier_due_date', 'cancellation_reason']);
+      if (stripped) status.textContent = 'Saved — supplier invoice/due fields Phase 5 SQL ke baad save honge.';
       if (error) { status.textContent = error.message; return; }
       area.innerHTML = '';
       setStatus('Booking updated. Journal entry bhi update ho gayi.');
@@ -1519,7 +1860,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
     area.innerHTML = `
       <form id="booking-entry" class="record-form">
-        <h3>New booking</h3>
+        <h3>New sale entry</h3>
         <div class="form-grid">
           <label>Service
             <select name="service_type" required>
@@ -1531,9 +1872,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           <label>Customer
             <select name="customer_id" required>${partyOptions(p => p.is_customer, '— Select customer —')}</select>
           </label>
-          ${isSales() ? '' : `<label>Supplier
-            <select name="supplier_id">${partyOptions(p => p.is_supplier, '— Select supplier —')}</select>
-          </label>`}
+          ${isSales() ? '' : ''}
           <label>Passenger name<input name="passenger_name" required maxlength="180" placeholder="Passenger / applicant name"></label>
           <label>Route / Package<input name="route_or_package" maxlength="240" placeholder="e.g. ISB–DXB return / 15-day Umrah package"></label>
           <label>PNR / Reference<input name="pnr_or_reference" maxlength="80" placeholder="PNR or supplier reference"></label>
@@ -1547,12 +1886,21 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
             </select>
           </label>
           <label>Selling price (PKR)<input name="selling_price" type="number" min="0.01" step="0.01" required></label>
-          ${showCost ? '<label>Supplier cost (PKR)<input name="supplier_cost" type="number" min="0" step="0.01" placeholder="Khali = cost abhi nahi"></label>' : ''}
         </div>
+        ${showCost ? `<fieldset class="accounts-box">
+          <legend>Accounts — supplier section (sales ko nahi dikhta)</legend>
+          <div class="form-grid">
+            <label>Supplier<select name="supplier_id">${partyOptions(p => p.is_supplier, '— Select supplier —')}</select></label>
+            <label>Supplier cost (PKR)<input name="supplier_cost" type="number" min="0" step="0.01" placeholder="Khali = cost abhi nahi"></label>
+            <label>Supplier invoice no<input name="supplier_invoice_no" maxlength="80"></label>
+            <label>Supplier due date<input name="supplier_due_date" type="date"></label>
+          </div>
+          <p class="muted">Cost code service ke hisaab se lagega (5010–5070). Supplier invoice baad mein Accounts section se bhi entry ho sakti hai.</p>
+        </fieldset>` : ''}
         <label>Notes<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
         ${!partyList.length ? '<p class="muted">Note: customers/suppliers list khaali hai — pehle Customers &amp; Suppliers mein party add karein.</p>' : ''}
         <div class="form-actions">
-          <button class="primary" type="submit">Save booking</button>
+          <button class="primary" type="submit">Save sale</button>
           <button class="secondary" type="button" id="cancel-booking">Cancel</button>
         </div>
         <p id="booking-status"></p>
@@ -1596,14 +1944,26 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       const ref = (row && typeof row === 'object')
         ? (row.booking_ref || row.ref || row.id || '')
         : (row || '');
+      // Supplier invoice no/due (Phase 5 columns) — booking id mile to update.
+      const invNo = showCost ? String(f.get('supplier_invoice_no') || '').trim() : '';
+      const dueDate = showCost ? (f.get('supplier_due_date') || null) : null;
+      const newId = (row && typeof row === 'object') ? row.id : null;
+      if ((invNo || dueDate) && newId) {
+        const { stripped } = await updateWithFallback('skyora_bookings',
+          { supplier_invoice_no: invNo || null, supplier_due_date: dueDate },
+          'id', newId, ['supplier_invoice_no', 'supplier_due_date']);
+        if (stripped) setStatus('Sale saved. Supplier invoice fields Phase 5 SQL ke baad save honge.', true);
+      }
       area.innerHTML = '';
-      setStatus(ref ? `Booking saved. Ref: ${ref}` : 'Booking saved.');
+      if (!((invNo || dueDate) && phase5Ready === false)) {
+        setStatus(ref ? `Sale saved. Ref: ${ref}. Invoice button se customer invoice banayein.` : 'Sale saved.');
+      }
       loadBookings();
     };
   }
 
   // ---- Professional print (A4) -------------------------------------------
-  function printReport(title, bodyHtml) {
+  function printReport(title, bodyHtml, periodLabel = '') {
     showPrintSheet(`
       <div class="print-doc">
         <div class="invoice-head">
@@ -1614,6 +1974,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           </div>
           <div class="invoice-meta">
             <b>${esc(title.toUpperCase())}</b>
+            ${periodLabel ? `<span>Period: ${esc(periodLabel)}</span>` : ''}
             <span>Date: ${esc(fmtDate(today()))}</span>
             <span>Currency: PKR</span>
           </div>
@@ -1741,23 +2102,27 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       ['other_income', 'Other income']
   ];
   const PAYMENT_METHODS = ['cash', 'bank', 'card', 'online', 'other'];
+  let getAccountsRange = null;
 
   async function paymentsWorkspace() {
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="workspace-head">
           <div>
-            <span class="eyebrow">MONEY IN / OUT</span>
-            <h2>Payments &amp; Expenses</h2>
-            <p class="muted">Customer receipts, supplier payments aur roz ke expenses.</p>
+            <span class="eyebrow">ACCOUNTS — PAYMENTS &amp; EXPENSES</span>
+            <h2>Accounts</h2>
+            <p class="muted">Customer receipt, supplier invoice, supplier payment, expenses aur reconciliation — paisay ka poora flow yahan. Margin/profit report yahan nahi.</p>
           </div>
           <span class="currency-tag">PKR</span>
         </div>
         <div id="payment-forms"><p class="muted">Loading…</p></div>
-        <h3>Recent payments</h3>
+        ${dateRangeHtml('accounts')}
+        <h3>Payments register</h3>
         <div id="payment-list"><p class="muted">Loading payments…</p></div>
-        <h3>Recent expenses</h3>
+        <h3>Expenses register</h3>
         <div id="expense-list"><p class="muted">Loading expenses…</p></div>
+        <h3>Bank / Cash reconciliation</h3>
+        <div id="module-data"><p class="muted">Loading reconciliation…</p></div>
       </section>`;
 
     const [accountsRes, bookingsRes] = await Promise.all([
@@ -1765,8 +2130,8 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         .select('id, account_code, account_name, account_kind, is_active')
         .order('account_code').limit(300),
       db.from('skyora_bookings')
-        .select('id, booking_ref, passenger_name, service_type')
-        .order('created_at', { ascending: false }).limit(100),
+        .select('id, booking_ref, passenger_name, service_type, supplier_id, supplier_cost, pnr_or_reference')
+        .order('created_at', { ascending: false }).limit(200),
       fetchParties()
     ]);
     if (activeModule !== 'payments') return;
@@ -1782,7 +2147,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
     document.querySelector('#payment-forms').innerHTML = `
       <form id="payment-entry" class="record-form">
-        <h3>New payment / receipt</h3>
+        <h3>Customer receipt / Supplier payment</h3><p class="muted">Type select karein: customer receipt = paisa aaya, supplier payment = paisa gaya. Dono booking reference se linked.</p>
         <div class="form-grid">
           <label>Type
             <select name="payment_type">
@@ -1796,16 +2161,35 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           <label>Booking (optional)<select name="booking_id">${bookingOptions}</select></label>
           <label>Party (optional)<select name="party_id">${partyOptions(() => true, '— No party —')}</select></label>
           <label>Reference<input name="reference" maxlength="120" placeholder="Receipt / bank reference"></label>
+          <label>Document / Receipt no<input name="document_no" maxlength="80" placeholder="e.g. RCP-001 / PAY-001"></label>
         </div>
         <label>Notes<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
         <div class="form-actions"><button class="primary" type="submit">Save payment</button></div>
         <p id="payment-status"></p>
       </form>
 
-      <form id="expense-entry" class="record-form">
-        <h3>Quick expense</h3>
+      <form id="supplier-invoice-entry" class="record-form">
+        <h3>Supplier invoice entry</h3>
+        <p class="muted">Supplier ka bill aaye to booking par supplier + cost + invoice no + due date + ticket/PNR reference lagayein. Cost code service se lagega (5010–5070), payable supplier ke naam (2100).</p>
         <div class="form-grid">
-          <label>Category
+          <label>Booking / Sale<select name="booking_id" required>${bookingOptions}</select></label>
+          <label>Supplier<select name="supplier_id" required>${partyOptions(x => x.is_supplier, '— Select supplier —')}</select></label>
+          <label>Supplier cost (PKR)<input name="supplier_cost" type="number" min="0.01" step="0.01" required></label>
+          <label>Supplier invoice no<input name="supplier_invoice_no" maxlength="80" placeholder="Supplier bill number"></label>
+          <label>Due date<input name="supplier_due_date" type="date"></label>
+          <label>Ticket / PNR reference<input name="pnr_or_reference" maxlength="80" placeholder="Ticket number / PNR"></label>
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Save supplier invoice</button></div>
+        <p id="supplier-invoice-status"></p>
+      </form>
+
+      <form id="expense-entry" class="record-form">
+        <h3>Expense entry</h3>
+        <div class="form-grid">
+          <label>Expense head (account code)
+            <select name="account_code">${expenseHeadOptions('6900')}</select></label>
+          <label>Document / Bill no<input name="document_no" maxlength="80" placeholder="Bill / voucher number"></label>
+          <label>Category (note)
             <input name="category" required maxlength="80" list="expense-categories" placeholder="e.g. rent">
             <datalist id="expense-categories">
               <option value="rent"></option><option value="salaries"></option>
@@ -1846,7 +2230,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         invoiceId = inv.data?.[0]?.id || null;
       }
       const chosenAccount = accounts.find(a => a.id === f.get('financial_account_id'));
-      const { error } = await db.from('skyora_payments').insert({
+      const { error, stripped } = await insertWithFallback('skyora_payments', {
         invoice_id: invoiceId,
         booking_id: f.get('booking_id') || null,
         party_id: Number(f.get('party_id')) || null,
@@ -1856,18 +2240,43 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         method: chosenAccount ? (chosenAccount.account_kind === 'bank' ? 'bank' : 'cash') : String(f.get('method') || 'cash'),
         financial_account_id: f.get('financial_account_id') || null,
         reference: String(f.get('reference') || '').trim() || null,
+        document_no: String(f.get('document_no') || '').trim() || null,
         notes: String(f.get('notes') || '').trim() || null,
         created_by: currentUser.id
-      });
+      }, ['document_no']);
 
       if (error) {
         status.textContent = looksLikeMissingSql(error)
           ? SQL_MISSING + ' Payment save nahi hui.' : error.message;
         return;
       }
-      status.textContent = 'Payment saved.';
+      status.textContent = stripped ? 'Payment saved. (Document no Phase 5 SQL ke baad save hoga.)' : 'Payment saved.';
       e.currentTarget.reset();
       loadPayments();
+    };
+
+    document.querySelector('#supplier-invoice-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = document.querySelector('#supplier-invoice-status');
+      if (!f.get('booking_id') || !f.get('supplier_id')) { status.textContent = 'Booking aur supplier dono select karein.'; return; }
+      if (!(Number(f.get('supplier_cost') || 0) > 0)) { status.textContent = 'Supplier cost 0 se zyada hona chahiye.'; return; }
+      status.textContent = 'Saving…';
+      const payload = {
+        supplier_id: Number(f.get('supplier_id')) || null,
+        supplier_cost: Number(f.get('supplier_cost')),
+        supplier_invoice_no: String(f.get('supplier_invoice_no') || '').trim() || null,
+        supplier_due_date: f.get('supplier_due_date') || null
+      };
+      const pnr = String(f.get('pnr_or_reference') || '').trim();
+      if (pnr) payload.pnr_or_reference = pnr;
+      const { error, stripped } = await updateWithFallback('skyora_bookings', payload,
+        'id', f.get('booking_id'), ['supplier_invoice_no', 'supplier_due_date']);
+      if (error) { status.textContent = error.message; return; }
+      status.textContent = stripped
+        ? 'Supplier + cost save ho gaya. Invoice no/due date Phase 5 SQL ke baad save honge.'
+        : 'Supplier invoice save ho gayi — payable aur journal update ho gaya.';
+      e.currentTarget.reset();
     };
 
     document.querySelector('#expense-entry').onsubmit = async e => {
@@ -1879,39 +2288,51 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       status.textContent = 'Saving…';
 
       if (!f.get('financial_account_id')) { status.textContent = 'Financial account (cash/bank) select karein.'; return; }
-      const { error } = await db.from('skyora_expenses').insert({
-        category: String(f.get('category') || '').trim(),
+      const head = EXPENSE_HEADS.find(([c]) => c === String(f.get('account_code')));
+      const { error, stripped } = await insertWithFallback('skyora_expenses', {
+        account_code: String(f.get('account_code') || '6900'),
+        document_no: String(f.get('document_no') || '').trim() || null,
+        category: String(f.get('category') || '').trim() || (head ? head[1] : 'other'),
         amount,
         expense_date: f.get('expense_date') || today(),
         method: String(f.get('method') || 'cash'),
         financial_account_id: f.get('financial_account_id') || null,
         notes: String(f.get('notes') || '').trim() || null,
         created_by: currentUser.id
-      });
+      }, ['account_code', 'document_no']);
 
       if (error) {
         status.textContent = looksLikeMissingSql(error)
           ? SQL_MISSING + ' Expense save nahi hua.' : error.message;
         return;
       }
-      status.textContent = 'Expense saved.';
+      status.textContent = stripped ? 'Expense saved. (Account code/document no Phase 5 SQL ke baad save honge.)' : 'Expense saved.';
       e.currentTarget.reset();
       loadExpenses();
     };
 
+    getAccountsRange = bindDateRange(document.querySelector('#content'), 'accounts',
+      () => { loadPayments(); loadExpenses(); });
     loadPayments();
     loadExpenses();
+    reconciliationView();
   }
 
   async function loadPayments() {
     const area = document.querySelector('#payment-list');
     if (!area) return;
 
-    const { data, error } = await db
-      .from('skyora_payments')
-      .select('id, booking_id, party_id, payment_type, amount, payment_date, method, reference, notes')
-      .order('payment_date', { ascending: false })
-      .limit(100);
+    const range = getAccountsRange ? getAccountsRange() : null;
+    const runPay = async (cols) => {
+      let q = db.from('skyora_payments').select(cols)
+        .order('payment_date', { ascending: false }).limit(500);
+      if (range) q = applyRange(q, 'payment_date', range);
+      return q;
+    };
+    let { data, error } = await runPay('id, booking_id, party_id, payment_type, amount, payment_date, method, reference, document_no, notes');
+    if (error && (isMissingColumn(error) || looksLikeMissingSql(error))) {
+      ({ data, error } = await runPay('id, booking_id, party_id, payment_type, amount, payment_date, method, reference, notes'));
+    }
 
     if (!document.querySelector('#payment-list')) return;
     if (error) {
@@ -1920,7 +2341,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
     if (!data?.length) {
-      area.innerHTML = '<div class="empty-state">No payments yet.</div>';
+      area.innerHTML = '<div class="empty-state">Is period mein koi payment nahi.</div>';
       return;
     }
 
@@ -1930,7 +2351,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         <button class="secondary" id="payment-csv" type="button">Export CSV</button>
       </div>
       <div class="table-wrap" id="payment-table"><table>
-        <thead><tr><th>Date</th><th>Type</th><th>Party</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th>${isCeo() ? '<th>Action</th>' : ''}</tr></thead>
+        <thead><tr><th>Date</th><th>Type</th><th>Party</th><th>Amount</th><th>Method</th><th>Doc no</th><th>Reference</th><th>Notes</th>${isCeo() ? '<th>Action</th>' : ''}</tr></thead>
         <tbody>
           ${data.map(p => `<tr>
             <td>${esc(p.payment_date || '—')}</td>
@@ -1938,6 +2359,7 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
             <td>${esc(partyMap.get(p.party_id) || '—')}</td>
             <td>${esc(fmtPKR(p.amount))}</td>
             <td>${esc(p.method || '—')}</td>
+            <td>${esc(p.document_no || '—')}</td>
             <td>${esc(p.reference || '—')}</td>
             <td>${esc(p.notes || '—')}</td>
             ${isCeo() ? `<td><button class="secondary danger" data-payment-delete="${esc(p.id)}">Delete</button></td>` : ''}
@@ -1946,9 +2368,9 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       </table></div>`;
     bindSearch('payment-search', area.querySelector('#payment-table'));
     area.querySelector('#payment-csv').onclick = () => downloadCsv('skyora-payments.csv',
-      ['Date', 'Type', 'Party', 'Amount', 'Method', 'Reference', 'Notes'],
+      ['Date', 'Type', 'Party', 'Amount', 'Method', 'Document no', 'Reference', 'Notes'],
       data.map(p => [p.payment_date, typeLabel(p.payment_type), partyMap.get(p.party_id) || '',
-        p.amount, p.method, p.reference || '', p.notes || '']));
+        p.amount, p.method, p.document_no || '', p.reference || '', p.notes || '']));
     area.querySelectorAll('[data-payment-delete]').forEach(btn => {
       btn.onclick = async () => {
         if (!confirm('Ye payment delete karein? Journal entry bhi hat jayegi.')) return;
@@ -1963,11 +2385,11 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     const area = document.querySelector('#expense-list');
     if (!area) return;
 
-    const { data, error } = await db
-      .from('skyora_expenses')
-      .select('*')
-      .order('expense_date', { ascending: false })
-      .limit(50);
+    const range = getAccountsRange ? getAccountsRange() : null;
+    let q = db.from('skyora_expenses').select('*')
+      .order('expense_date', { ascending: false }).limit(500);
+    if (range) q = applyRange(q, 'expense_date', range);
+    const { data, error } = await q;
 
     if (!document.querySelector('#expense-list')) return;
     if (error) {
@@ -1976,23 +2398,32 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
     if (!data?.length) {
-      area.innerHTML = '<div class="empty-state">No expenses yet.</div>';
+      area.innerHTML = '<div class="empty-state">Is period mein koi expense nahi.</div>';
       return;
     }
 
+    const headName = code => (EXPENSE_HEADS.find(([c]) => c === String(code)) || [null, ''])[1];
     area.innerHTML = `
+      <div class="toolbar no-print"><button class="secondary" id="expense-csv" type="button">Export CSV</button>
+      <span class="muted">Total: <b>${esc(fmtPKR(data.reduce((sum, x) => sum + Number(x.amount || 0), 0)))}</b></span></div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Date</th><th>Category</th><th>Amount</th><th>Method</th><th>Notes</th></tr></thead>
+        <thead><tr><th>Date</th><th>Head</th><th>Category</th><th>Doc no</th><th>Amount</th><th>Method</th><th>Notes</th></tr></thead>
         <tbody>
           ${data.map(x => `<tr>
-            <td>${esc(x.expense_date || x.payment_date || x.date || '—')}</td>
+            <td>${esc(fmtDate(x.expense_date || x.payment_date || x.date))}</td>
+            <td>${x.account_code ? esc(x.account_code) + ' — ' + esc(headName(x.account_code)) : '—'}</td>
             <td>${esc(x.category || '—')}</td>
+            <td>${esc(x.document_no || '—')}</td>
             <td>${esc(fmtPKR(x.amount))}</td>
             <td>${esc(x.method || '—')}</td>
             <td>${esc(x.notes || '—')}</td>
           </tr>`).join('')}
         </tbody>
       </table></div>`;
+    area.querySelector('#expense-csv').onclick = () => downloadCsv('skyora-expenses.csv',
+      ['Date','Account code','Head','Category','Document no','Amount','Method','Notes'],
+      data.map(x => [x.expense_date, x.account_code || '', headName(x.account_code), x.category || '',
+        x.document_no || '', x.amount, x.method, x.notes || '']));
   }
 
   // ---- Employees & Payroll (CEO / accounts; sales no access) -------------
@@ -2009,20 +2440,35 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     e.is_active !== false && String(e.status || 'active').toLowerCase() === 'active';
 
   let employeeCache = [];
+  let getPayrollRange = null;
+  const empOptions = sel => '<option value="">— Select employee —</option>' +
+    employeeCache.map(e => `<option value="${esc(e.id)}" ${String(sel) === String(e.id) ? 'selected' : ''}>${esc(empCode(e))} — ${esc(empName(e))}</option>`).join('');
 
   function employeesWorkspace() {
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="workspace-head">
           <div>
-            <span class="eyebrow">TEAM</span>
-            <h2>Employees &amp; Payroll</h2>
-            <p class="muted">Employee records, monthly payroll aur payslips.</p>
+            <span class="eyebrow">HR &amp; PAYROLL</span>
+            <h2>HR &amp; Payroll</h2>
+            <p class="muted">Employee file, attendance, leave, advances, monthly payroll, payslips aur employee ledger.</p>
           </div>
           <button class="primary" id="add-employee">+ Add employee</button>
         </div>
         <div id="employee-form"></div>
         <div id="employee-list"><p class="muted">Loading employees…</p></div>
+
+        <h3>Attendance</h3>
+        <div id="attendance-area"><p class="muted">Loading attendance…</p></div>
+
+        <h3>Leave requests</h3>
+        <div id="leave-area"><p class="muted">Loading leave…</p></div>
+
+        <h3>Employee advances</h3>
+        <div id="advances-area"><p class="muted">Loading advances…</p></div>
+
+        <h3>Employee ledger</h3>
+        <div id="employee-ledger-area"><p class="muted">Loading…</p></div>
 
         <h3>Monthly payroll</h3>
         <div class="form-grid">
@@ -2031,13 +2477,22 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         </div>
         <div id="payroll-draft"></div>
         <h3>Saved payroll items</h3>
+        ${dateRangeHtml('payroll')}
         <div id="payroll-items"><p class="muted">Loading payroll…</p></div>
       </section>`;
 
     document.querySelector('#add-employee').onclick = () => employeeForm();
     document.querySelector('#generate-payroll').onclick = () => generatePayroll();
-    // Employees first so payroll item rows can show employee names.
-    loadEmployees().then(() => loadPayrollItems());
+    getPayrollRange = bindDateRange(document.querySelector('#content'), 'payroll',
+      () => loadPayrollItems());
+    // Employees first so other sections can show employee names.
+    loadEmployees().then(() => {
+      loadPayrollItems();
+      attendanceSection();
+      leaveSection();
+      advancesSection();
+      employeeLedgerSection();
+    });
   }
 
   async function loadEmployees() {
@@ -2061,15 +2516,16 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
 
-    area.innerHTML = searchBar('employee-search', 'Search code, name, title, phone…') + `
+    area.innerHTML = searchBar('employee-search', 'Search code, name, designation, department, phone, CNIC…') + `
       <div class="table-wrap" id="employee-table"><table>
-        <thead><tr><th>Code</th><th>Name</th><th>Role / Title</th><th>Phone</th><th>Monthly salary</th><th>Join date</th><th>Status</th><th>Action</th></tr></thead>
+        <thead><tr><th>Code</th><th>Name</th><th>Designation / Dept</th><th>Phone / WhatsApp</th><th>CNIC</th><th>Monthly salary</th><th>Join date</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>
           ${employeeCache.map(e => `<tr>
             <td>${esc(empCode(e))}</td>
             <td>${esc(empName(e))}</td>
-            <td>${esc(empTitle(e))}</td>
-            <td>${esc(e.phone || '—')}</td>
+            <td>${esc(e.designation || empTitle(e))}${e.department ? '<br>' + esc(e.department) : ''}</td>
+            <td>${esc(e.phone || '—')}${e.whatsapp ? '<br>WA: ' + esc(e.whatsapp) : ''}</td>
+            <td>${esc(e.cnic || '—')}</td>
             <td>${esc(fmtPKR(empSalary(e)))}</td>
             <td>${esc(empJoin(e))}</td>
             <td><span class="status-pill">${esc(e.status || (e.is_active === false ? 'inactive' : 'active'))}</span></td>
@@ -2094,20 +2550,51 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
   function employeeForm(existing = null) {
     const area = document.querySelector('#employee-form');
+    const v = k => esc(existing?.[k] ?? '');
+    const sel = (k, val) => existing?.[k] === val ? 'selected' : '';
     area.innerHTML = `
       <form id="employee-entry" class="record-form">
-        <h3>${existing ? 'Edit' : 'Add'} employee</h3>
+        <h3>${existing ? 'Edit' : 'Add'} employee ${existing ? '(' + esc(empCode(existing)) + ')' : ''}</h3>
         <div class="form-grid">
-          <label>Employee code<input name="employee_code" value="${esc(existing?.employee_code || '')}" required maxlength="40" placeholder="EMP-001"></label>
-          <label>Full name<input name="full_name" value="${esc(existing?.full_name || '')}" required maxlength="180"></label>
-          <label>Role / Title<input name="job_title" value="${esc(existing?.role_title || '')}" maxlength="120" placeholder="e.g. Sales Executive"></label>
-          <label>Phone<input name="phone" value="${esc(existing?.phone || '')}" maxlength="40"></label>
-          <label>Monthly salary (PKR)<input name="monthly_salary" type="number" min="0" step="0.01" value="${esc(existing?.monthly_salary ?? 0)}" required></label>
+          <label>Employee ID / Code<input name="employee_code" value="${v('employee_code')}" required maxlength="40" placeholder="EMP-0001"></label>
+          <label>Full name<input name="full_name" value="${v('full_name')}" required maxlength="180"></label>
+          <label>Father name<input name="father_name" value="${v('father_name')}" maxlength="180"></label>
+          <label>Date of birth<input name="dob" type="date" value="${v('dob')}"></label>
+          <label>CNIC<input name="cnic" value="${v('cnic')}" maxlength="20" placeholder="xxxxx-xxxxxxx-x"></label>
+          <label>Phone<input name="phone" value="${v('phone')}" maxlength="40"></label>
+          <label>WhatsApp<input name="whatsapp" value="${v('whatsapp')}" maxlength="40"></label>
+          <label>Email<input name="email" type="email" value="${v('email')}" maxlength="180"></label>
+          <label>City<input name="city" value="${v('city')}" maxlength="100"></label>
           <label>Join date<input name="join_date" type="date" value="${esc(existing?.join_date || today())}"></label>
+          <label>Designation<input name="designation" value="${esc(existing?.designation || existing?.role_title || '')}" maxlength="120" placeholder="e.g. Sales Executive"></label>
+          <label>Department
+            <select name="department">
+              ${['Sales','Accounts','Operations','Management','HR'].map(d =>
+                `<option ${sel('department', d)}>${d}</option>`).join('')}
+            </select></label>
+          <label>Employment type
+            <select name="employment_type">
+              ${[['permanent','Permanent'],['contract','Contract'],['part_time','Part-time']].map(([val, lab]) =>
+                `<option value="${val}" ${sel('employment_type', val)}>${lab}</option>`).join('')}
+            </select></label>
           <label>Status
-            <select name="status"><option value="active" ${existing?.status !== 'inactive' ? 'selected' : ''}>active</option><option value="inactive" ${existing?.status === 'inactive' ? 'selected' : ''}>inactive</option></select>
-          </label>
+            <select name="status">
+              ${[['active','Active'],['on_leave','On leave'],['resigned','Resigned'],['terminated','Terminated'],['inactive','Inactive']].map(([val, lab]) =>
+                `<option value="${val}" ${sel('status', val)}>${lab}</option>`).join('')}
+            </select></label>
+          <label>Basic / Monthly salary (PKR)<input name="monthly_salary" type="number" min="0" step="0.01" value="${esc(existing?.monthly_salary ?? 0)}" required></label>
+          <label>House allowance<input name="house_allowance" type="number" min="0" step="0.01" value="${esc(existing?.house_allowance ?? 0)}"></label>
+          <label>Transport allowance<input name="transport_allowance" type="number" min="0" step="0.01" value="${esc(existing?.transport_allowance ?? 0)}"></label>
+          <label>Other allowance<input name="other_allowance" type="number" min="0" step="0.01" value="${esc(existing?.other_allowance ?? 0)}"></label>
+          <label>Bank name<input name="bank_name" value="${v('bank_name')}" maxlength="120"></label>
+          <label>Bank account (masked only)<input name="bank_account_masked" value="${v('bank_account_masked')}" maxlength="80" placeholder="****1234"></label>
+          <label>Emergency contact<input name="emergency_contact" value="${v('emergency_contact')}" maxlength="180"></label>
+          <label>Documents reference<input name="documents_ref" value="${v('documents_ref')}" maxlength="240" placeholder="CNIC copy / contract file ref"></label>
+          <label>Reporting manager<input name="reporting_manager" value="${v('reporting_manager')}" maxlength="180"></label>
+          <label>Work location<input name="work_location" value="${v('work_location')}" maxlength="120" placeholder="Islamabad / Riyadh / Remote"></label>
         </div>
+        <label>Current address<textarea name="address" rows="2" maxlength="500">${v('address')}</textarea></label>
+        <label>Permanent address<textarea name="permanent_address" rows="2" maxlength="500">${v('permanent_address')}</textarea></label>
         <div class="form-actions">
           <button class="primary" type="submit">${existing ? 'Update' : 'Save'} employee</button>
           <button class="secondary" type="button" id="cancel-employee">Cancel</button>
@@ -2126,18 +2613,38 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       if (!String(f.get('employee_code')).trim() || !String(f.get('full_name')).trim()) {
         status.textContent = 'Code aur naam lazmi hai.'; return;
       }
+      const txt = k => String(f.get(k) || '').trim() || null;
+      const masked = txt('bank_account_masked');
+      if (masked && masked.replace(/\D/g, '').length > 6) {
+        status.textContent = 'Bank account sirf masked likhein (aakhri 4 digits), poora number nahi.'; return;
+      }
       const payload = {
         employee_code: String(f.get('employee_code')).trim(),
         full_name: String(f.get('full_name')).trim(),
-        role_title: String(f.get('job_title') || '').trim() || null,
-        phone: String(f.get('phone') || '').trim() || null,
+        role_title: txt('designation'),
+        phone: txt('phone'),
         monthly_salary: Number(f.get('monthly_salary') || 0),
         join_date: f.get('join_date') || null,
-        status: String(f.get('status') || 'active')
+        status: String(f.get('status') || 'active'),
+        father_name: txt('father_name'), dob: f.get('dob') || null, cnic: txt('cnic'),
+        whatsapp: txt('whatsapp'), email: txt('email'), address: txt('address'),
+        permanent_address: txt('permanent_address'), city: txt('city'),
+        designation: txt('designation'), department: txt('department'),
+        employment_type: txt('employment_type'),
+        house_allowance: Number(f.get('house_allowance') || 0),
+        transport_allowance: Number(f.get('transport_allowance') || 0),
+        other_allowance: Number(f.get('other_allowance') || 0),
+        bank_name: txt('bank_name'), bank_account_masked: masked,
+        emergency_contact: txt('emergency_contact'), documents_ref: txt('documents_ref'),
+        reporting_manager: txt('reporting_manager'), work_location: txt('work_location')
       };
-      const { error } = existing
-        ? await db.from('skyora_employees').update(payload).eq('id', existing.id)
-        : await db.from('skyora_employees').insert({ ...payload, created_by: currentUser.id });
+      const PHASE5_EMP = ['father_name','dob','cnic','whatsapp','email','address','permanent_address',
+        'city','designation','department','employment_type','house_allowance','transport_allowance',
+        'other_allowance','bank_name','bank_account_masked','emergency_contact','documents_ref',
+        'reporting_manager','work_location'];
+      const { error, stripped } = existing
+        ? await updateWithFallback('skyora_employees', payload, 'id', existing.id, PHASE5_EMP)
+        : await insertWithFallback('skyora_employees', { ...payload, created_by: currentUser.id }, PHASE5_EMP);
 
       if (error) {
         status.textContent = looksLikeMissingSql(error)
@@ -2145,12 +2652,13 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         return;
       }
       area.innerHTML = '';
-      setStatus(existing ? 'Employee updated.' : 'Employee saved.');
-      loadEmployees();
+      setStatus((existing ? 'Employee updated.' : 'Employee saved.') +
+        (stripped ? ' (Naye HR fields Phase 5 SQL ke baad save honge.)' : ''));
+      loadEmployees().then(() => { attendanceSection(); leaveSection(); advancesSection(); employeeLedgerSection(); });
     };
   }
 
-  function generatePayroll() {
+  async function generatePayroll() {
     const area = document.querySelector('#payroll-draft');
     const month = document.querySelector('#payroll-month').value || thisMonth();
     const active = employeeCache.filter(empActive);
@@ -2160,20 +2668,35 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       return;
     }
 
+    // Outstanding advances (Phase 5 table; na ho to khamoshi se 0)
+    const outstanding = new Map();
+    try {
+      const { data: adv } = await db.from('skyora_employee_advances')
+        .select('employee_id, amount, recovered_amount, status').limit(1000);
+      (adv || []).forEach(a => {
+        const bal = Number(a.amount || 0) - Number(a.recovered_amount || 0);
+        if (bal > 0) outstanding.set(a.employee_id, (outstanding.get(a.employee_id) || 0) + bal);
+      });
+    } catch (_e) { /* pre-SQL */ }
     payrollDraft = active.map(e => ({
-      employee_id: e.id, name: empName(e), basic: empSalary(e)
+      employee_id: e.id, name: empName(e), code: empCode(e),
+      designation: e.designation || empTitle(e), basic: empSalary(e),
+      allowances: Number(e.house_allowance || 0) + Number(e.transport_allowance || 0) + Number(e.other_allowance || 0),
+      advanceOutstanding: outstanding.get(e.id) || 0
     }));
 
     area.innerHTML = `
       <p class="muted">Payroll for ${esc(month)} — allowances/deductions likh kar net check karein, phir save karein.</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>Employee</th><th>Basic</th><th>Allowances</th><th>Deductions</th><th>Net</th><th>Payslip</th></tr></thead>
+        <thead><tr><th>Employee</th><th>Basic</th><th>Allowances</th><th>Deductions</th><th>Advance recovery</th><th>Net</th><th>Payslip</th></tr></thead>
         <tbody>
           ${payrollDraft.map((d, i) => `<tr>
-            <td>${esc(d.name)}</td>
+            <td>${esc(d.code)} — ${esc(d.name)}</td>
             <td>${esc(fmtPKR(d.basic))}</td>
-            <td><input type="number" min="0" step="0.01" value="0" data-allow="${i}" class="pay-input"></td>
+            <td><input type="number" min="0" step="0.01" value="${esc(d.allowances)}" data-allow="${i}" class="pay-input"></td>
             <td><input type="number" min="0" step="0.01" value="0" data-deduct="${i}" class="pay-input"></td>
+            <td><input type="number" min="0" step="0.01" value="0" data-advance="${i}" class="pay-input">
+              ${d.advanceOutstanding ? `<br><small class="muted">Outstanding: ${esc(fmtPKR(d.advanceOutstanding))}</small>` : ''}</td>
             <td><b data-net="${i}">${esc(fmtPKR(d.basic))}</b></td>
             <td><button class="secondary" type="button" data-draft-payslip="${i}">Payslip</button></td>
           </tr>`).join('')}
@@ -2199,23 +2722,25 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     const readRow = i => {
       const allow = Number(area.querySelector(`[data-allow="${i}"]`)?.value || 0);
       const deduct = Number(area.querySelector(`[data-deduct="${i}"]`)?.value || 0);
-      return { allow, deduct, net: payrollDraft[i].basic + allow - deduct };
+      const advance = Number(area.querySelector(`[data-advance="${i}"]`)?.value || 0);
+      return { allow, deduct, advance, net: payrollDraft[i].basic + allow - deduct - advance };
     };
     const refreshNet = i => {
       const cell = area.querySelector(`[data-net="${i}"]`);
       if (cell) cell.textContent = fmtPKR(readRow(i).net);
     };
     area.querySelectorAll('.pay-input').forEach(inp => {
-      inp.oninput = () => refreshNet(Number(inp.dataset.allow ?? inp.dataset.deduct));
+      inp.oninput = () => refreshNet(Number(inp.dataset.allow ?? inp.dataset.deduct ?? inp.dataset.advance));
     });
     area.querySelectorAll('[data-draft-payslip]').forEach(btn => {
       btn.onclick = () => {
         const i = Number(btn.dataset.draftPayslip);
         const r = readRow(i);
         openPayslip({
-          name: payrollDraft[i].name, month,
+          name: payrollDraft[i].name, code: payrollDraft[i].code,
+          designation: payrollDraft[i].designation, month, payslipNo: 'Draft',
           basic: payrollDraft[i].basic, allowances: r.allow,
-          deductions: r.deduct, net: r.net
+          deductions: r.deduct, advanceRecovery: r.advance, net: r.net
         });
       };
     });
@@ -2229,7 +2754,8 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           employee_id: d.employee_id,
           basic_salary: d.basic,
           allowances: r.allow,
-          deductions: r.deduct,
+          deductions: r.deduct + r.advance,
+          advance_recovery: r.advance,
         };
       });
       const totalNet = items.reduce((s, x) => s + (x.basic_salary + x.allowances - x.deductions), 0);
@@ -2256,19 +2782,21 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         return;
       }
 
-      const { error: itemsError } = await db
-        .from('skyora_payroll_items')
-        .insert(items.map(x => ({ ...x, run_id: run.id, created_by: currentUser.id,
+      const { error: itemsError, stripped: itemsStripped } = await insertWithFallback(
+        'skyora_payroll_items',
+        items.map(x => ({ ...x, run_id: run.id, created_by: currentUser.id,
           paid_date: paidDate,
           method: paidDate ? document.querySelector('#payroll-method').value : null,
-          financial_account_id: paidDate ? payAccount : null })));
+          financial_account_id: paidDate ? payAccount : null })),
+        ['advance_recovery']);
 
       if (itemsError) {
         status.textContent = 'Payroll run ban gaya lekin items save nahi hue: ' + itemsError.message;
         return;
       }
 
-      status.textContent = `Payroll saved for ${month}. Total net: ${fmtPKR(totalNet)}`;
+      status.textContent = `Payroll saved for ${month}. Total net: ${fmtPKR(totalNet)}` +
+        (itemsStripped ? ' (Advance recovery Phase 5 SQL ke baad save hogi.)' : '');
       loadPayrollItems();
     };
   }
@@ -2291,8 +2819,15 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     }
 
     payrollItemCache = data || [];
+    const range = getPayrollRange ? getPayrollRange() : null;
+    if (range) {
+      payrollItemCache = payrollItemCache.filter(x => {
+        const m = String(runMap.get(x.run_id)?.payroll_month || '').slice(0, 10);
+        return !m || (m >= range.from.slice(0, 7) + '-01' && m <= range.to);
+      });
+    }
     if (!payrollItemCache.length) {
-      area.innerHTML = '<div class="empty-state">No saved payroll items yet.</div>';
+      area.innerHTML = '<div class="empty-state">Is period mein saved payroll items nahi.</div>';
       return;
     }
 
@@ -2305,14 +2840,16 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
     area.innerHTML = `
       <div class="table-wrap"><table>
-        <thead><tr><th>Employee</th><th>Month</th><th>Basic</th><th>Allowances</th><th>Deductions</th><th>Net</th><th>Paid</th><th>Payslip</th></tr></thead>
+        <thead><tr><th>Payslip no</th><th>Employee</th><th>Month</th><th>Basic</th><th>Allowances</th><th>Deductions</th><th>Advance recovery</th><th>Net</th><th>Paid</th><th>Payslip</th></tr></thead>
         <tbody>
           ${payrollItemCache.map((x, i) => `<tr>
+            <td>${esc(x.payslip_no || '—')}</td>
             <td>${esc(nameOf(x.employee_id))}</td>
             <td>${esc(String(runMap.get(x.run_id)?.payroll_month || '').slice(0, 7) || '—')}</td>
             <td>${esc(fmtPKR(basic(x)))}</td>
             <td>${esc(fmtPKR(x.allowances))}</td>
             <td>${esc(fmtPKR(x.deductions))}</td>
+            <td>${esc(fmtPKR(x.advance_recovery || 0))}</td>
             <td><b>${esc(fmtPKR(net(x)))}</b></td>
             <td>${x.paid_date ? esc(x.paid_date) : 'Not paid'}</td>
             <td><button class="secondary" data-payslip="${i}">Payslip</button></td>
@@ -2323,8 +2860,13 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     area.querySelectorAll('[data-payslip]').forEach(btn => {
       btn.onclick = () => {
         const x = payrollItemCache[Number(btn.dataset.payslip)];
+        const emp = employeeCache.find(e => e.id === x.employee_id);
         openPayslip({
           name: nameOf(x.employee_id),
+          code: emp ? empCode(emp) : '—',
+          designation: emp ? (emp.designation || empTitle(emp)) : '',
+          payslipNo: x.payslip_no || '—',
+          advanceRecovery: Number(x.advance_recovery || 0),
           month: String(runMap.get(x.run_id)?.payroll_month || '').slice(0, 7) || '—',
           basic: basic(x),
           allowances: Number(x.allowances || 0),
@@ -2345,17 +2887,20 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
           </div>
           <div class="invoice-meta">
             <b>PAYSLIP</b>
+            <span>Payslip no: ${esc(p.payslipNo || '—')}</span>
             <span>Month: ${esc(fmtMonth(p.month))}</span>
           </div>
         </div>
         <div class="invoice-block">
           <small>EMPLOYEE</small>
-          <b>${esc(p.name)}</b>
+          <b>${esc(p.code ? p.code + ' — ' : '')}${esc(p.name)}</b>
+          ${p.designation ? `<span class="muted">${esc(p.designation)}</span>` : ''}
         </div>
         <div class="invoice-totals payslip-totals">
           <div><span>Basic salary</span><b>${esc(fmtPKR(p.basic))}</b></div>
           <div><span>Allowances</span><b>${esc(fmtPKR(p.allowances))}</b></div>
           <div><span>Deductions</span><b>${esc(fmtPKR(p.deductions))}</b></div>
+          ${p.advanceRecovery ? `<div><span>Advance recovery</span><b>${esc(fmtPKR(p.advanceRecovery))}</b></div>` : ''}
           <div class="invoice-balance"><span>Net pay</span><b>${esc(fmtPKR(p.net))}</b></div>
         </div>
         <p class="amount-words"><small>NET PAY IN WORDS</small><b>${esc(amountInWords(p.net))}</b></p>
@@ -2367,137 +2912,691 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
       </div>`);
   }
 
+
+  // ---- HR: attendance, leave, advances, employee ledger (Phase 5) -------
+  const empNameById = id => {
+    const e = employeeCache.find(x => String(x.id) === String(id));
+    return e ? `${empCode(e)} — ${empName(e)}` : '—';
+  };
+
+  async function attendanceSection() {
+    const area = document.querySelector('#attendance-area');
+    if (!area) return;
+    area.innerHTML = `
+      <form id="attendance-entry" class="record-form">
+        <div class="form-grid">
+          <label>Employee<select name="employee_id" required>${empOptions()}</select></label>
+          <label>Date<input name="date" type="date" value="${today()}" required></label>
+          <label>Status<select name="status">
+            <option value="present">Present</option><option value="absent">Absent</option>
+            <option value="late">Late</option><option value="half_day">Half day</option>
+            <option value="leave">On leave</option></select></label>
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Mark attendance</button></div>
+        <p id="attendance-status"></p>
+      </form>
+      ${dateRangeHtml('attendance')}
+      <div id="attendance-list"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const list = area.querySelector('#attendance-list');
+      const range = getRange();
+      let q = db.from('skyora_attendance').select('*').order('date', { ascending: false }).limit(1000);
+      q = applyRange(q, 'date', range);
+      const { data, error } = await q;
+      if (!document.querySelector('#attendance-list')) return;
+      if (error) {
+        list.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+          : `<div class="notice error">${esc(error.message)}</div>`;
+        return;
+      }
+      const rows = data || [];
+      const counts = {};
+      rows.forEach(r => { counts[r.status] = (counts[r.status] || 0) + 1; });
+      list.innerHTML = `<p class="muted">Period: ${esc(range.label)} · ${rows.length} records
+        ${Object.entries(counts).map(([k, v]) => `· ${esc(k)}: ${v}`).join(' ')}</p>` +
+        (rows.length ? `<div class="toolbar no-print"><button class="secondary" id="att-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Date</th><th>Employee</th><th>Status</th></tr></thead>
+          <tbody>${rows.map(r => `<tr><td>${esc(fmtDate(r.date))}</td>
+            <td>${esc(empNameById(r.employee_id))}</td>
+            <td><span class="status-pill">${esc(r.status)}</span></td></tr>`).join('')}</tbody>
+        </table></div>` : '<div class="empty-state">Is period mein attendance nahi.</div>');
+      const csv = list.querySelector('#att-csv');
+      if (csv) csv.onclick = () => downloadCsv('skyora-attendance.csv',
+        ['Date','Employee','Status'], rows.map(r => [r.date, empNameById(r.employee_id), r.status]));
+    };
+    const getRange = bindDateRange(area, 'attendance', () => load());
+    area.querySelector('#attendance-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = area.querySelector('#attendance-status');
+      status.textContent = 'Saving…';
+      const { error } = await db.from('skyora_attendance').insert({
+        employee_id: f.get('employee_id'), date: f.get('date'), status: String(f.get('status'))
+      });
+      if (error) {
+        status.textContent = looksLikeMissingSql(error) ? PHASE5_NOTE : error.message;
+        return;
+      }
+      status.textContent = 'Attendance marked.';
+      load();
+    };
+    load();
+  }
+
+  async function leaveSection() {
+    const area = document.querySelector('#leave-area');
+    if (!area) return;
+    area.innerHTML = `
+      <form id="leave-entry" class="record-form">
+        <div class="form-grid">
+          <label>Employee<select name="employee_id" required>${empOptions()}</select></label>
+          <label>Leave type<select name="leave_type">
+            <option value="casual">Casual</option><option value="sick">Sick</option>
+            <option value="annual">Annual</option><option value="unpaid">Unpaid</option></select></label>
+          <label>From<input name="from_date" type="date" value="${today()}" required></label>
+          <label>To<input name="to_date" type="date" value="${today()}" required></label>
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Save leave request</button></div>
+        <p id="leave-status"></p>
+      </form>
+      <div id="leave-list"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const list = area.querySelector('#leave-list');
+      const { data, error } = await db.from('skyora_leave_requests')
+        .select('*').order('from_date', { ascending: false }).limit(300);
+      if (!document.querySelector('#leave-list')) return;
+      if (error) {
+        list.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+          : `<div class="notice error">${esc(error.message)}</div>`;
+        return;
+      }
+      const rows = data || [];
+      list.innerHTML = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Employee</th><th>Type</th><th>From</th><th>To</th><th>Status</th>${isCeo() ? '<th>CEO decision</th>' : ''}</tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(empNameById(r.employee_id))}</td><td>${esc(r.leave_type)}</td>
+          <td>${esc(fmtDate(r.from_date))}</td><td>${esc(fmtDate(r.to_date))}</td>
+          <td><span class="status-pill">${esc(r.status || 'pending')}</span></td>
+          ${isCeo() ? `<td class="row-actions">${(r.status || 'pending') === 'pending'
+            ? `<button class="secondary" data-leave-approve="${esc(r.id)}">Approve</button>
+               <button class="secondary danger" data-leave-reject="${esc(r.id)}">Reject</button>` : '—'}</td>` : ''}
+        </tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state">Koi leave request nahi.</div>';
+      const decide = async (id, status) => {
+        const { error: e2 } = await db.from('skyora_leave_requests')
+          .update({ status }).eq('id', id);
+        if (e2) { setStatus(e2.message, true); return; }
+        setStatus('Leave ' + status + '.'); load();
+      };
+      list.querySelectorAll('[data-leave-approve]').forEach(b =>
+        b.onclick = () => decide(b.dataset.leaveApprove, 'approved'));
+      list.querySelectorAll('[data-leave-reject]').forEach(b =>
+        b.onclick = () => decide(b.dataset.leaveReject, 'rejected'));
+    };
+    area.querySelector('#leave-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = area.querySelector('#leave-status');
+      if (f.get('to_date') < f.get('from_date')) { status.textContent = 'To date From se pehle nahi ho sakti.'; return; }
+      status.textContent = 'Saving…';
+      const { error } = await db.from('skyora_leave_requests').insert({
+        employee_id: f.get('employee_id'), leave_type: String(f.get('leave_type')),
+        from_date: f.get('from_date'), to_date: f.get('to_date'), status: 'pending'
+      });
+      if (error) {
+        status.textContent = looksLikeMissingSql(error) ? PHASE5_NOTE : error.message;
+        return;
+      }
+      status.textContent = 'Leave request saved (pending — CEO approve karega).';
+      e.currentTarget.reset(); load();
+    };
+    load();
+  }
+
+  async function advancesSection() {
+    const area = document.querySelector('#advances-area');
+    if (!area) return;
+    const { data: accounts } = await db.from('skyora_financial_accounts')
+      .select('id, account_name, account_kind, is_active').order('account_code').limit(300);
+    if (!document.querySelector('#advances-area')) return;
+    const accountOptions = '<option value="">— Cash/Bank select —</option>' +
+      (accounts || []).filter(a => a.is_active !== false).map(a =>
+        `<option value="${esc(a.id)}">${esc(a.account_name)} (${esc(a.account_kind)})</option>`).join('');
+    area.innerHTML = `
+      <form id="advance-entry" class="record-form">
+        <p class="muted">Advance: Dr Employee Advances (1210) / Cr Cash-Bank. Recovery salary se installment-wise.</p>
+        <div class="form-grid">
+          <label>Employee<select name="employee_id" required>${empOptions()}</select></label>
+          <label>Date<input name="advance_date" type="date" value="${today()}" required></label>
+          <label>Amount (PKR)<input name="amount" type="number" min="0.01" step="0.01" required></label>
+          <label>Cash / Bank account<select name="financial_account_id">${accountOptions}</select></label>
+          <label>Reference<input name="reference" maxlength="120"></label>
+        </div>
+        <label>Notes<textarea name="notes" rows="2" maxlength="1000"></textarea></label>
+        <div class="form-actions"><button class="primary" type="submit">Give advance</button></div>
+        <p id="advance-status"></p>
+      </form>
+      <div id="advance-list"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const list = area.querySelector('#advance-list');
+      const { data, error } = await db.from('skyora_employee_advances')
+        .select('*').order('advance_date', { ascending: false }).limit(500);
+      if (!document.querySelector('#advance-list')) return;
+      if (error) {
+        list.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+          : `<div class="notice error">${esc(error.message)}</div>`;
+        return;
+      }
+      const rows = data || [];
+      const outstanding = rows.reduce((sum, r) =>
+        sum + Math.max(0, Number(r.amount || 0) - Number(r.recovered_amount || 0)), 0);
+      list.innerHTML = `<p class="muted">Total outstanding advances: <b>${esc(fmtPKR(outstanding))}</b></p>` +
+        (rows.length ? `<div class="toolbar no-print"><button class="secondary" id="adv-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Date</th><th>Employee</th><th>Amount</th><th>Recovered</th><th>Balance</th><th>Reference</th><th>Status</th></tr></thead>
+          <tbody>${rows.map(r => `<tr>
+            <td>${esc(fmtDate(r.advance_date))}</td><td>${esc(empNameById(r.employee_id))}</td>
+            <td>${esc(fmtPKR(r.amount))}</td><td>${esc(fmtPKR(r.recovered_amount || 0))}</td>
+            <td><b>${esc(fmtPKR(Number(r.amount || 0) - Number(r.recovered_amount || 0)))}</b></td>
+            <td>${esc(r.reference || '—')}</td>
+            <td><span class="status-pill">${esc(r.status || 'active')}</span></td>
+          </tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state">Koi advance nahi diya gaya.</div>');
+      const csv = list.querySelector('#adv-csv');
+      if (csv) csv.onclick = () => downloadCsv('skyora-employee-advances.csv',
+        ['Date','Employee','Amount','Recovered','Balance','Reference','Status'],
+        rows.map(r => [r.advance_date, empNameById(r.employee_id), r.amount, r.recovered_amount || 0,
+          Number(r.amount || 0) - Number(r.recovered_amount || 0), r.reference || '', r.status || '']));
+    };
+    area.querySelector('#advance-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = area.querySelector('#advance-status');
+      if (!(Number(f.get('amount') || 0) > 0)) { status.textContent = 'Amount 0 se zyada hona chahiye.'; return; }
+      status.textContent = 'Saving…';
+      const { error } = await db.from('skyora_employee_advances').insert({
+        employee_id: f.get('employee_id'), advance_date: f.get('advance_date') || today(),
+        amount: Number(f.get('amount')), recovered_amount: 0,
+        financial_account_id: f.get('financial_account_id') || null,
+        reference: String(f.get('reference') || '').trim() || null,
+        notes: String(f.get('notes') || '').trim() || null, status: 'active'
+      });
+      if (error) {
+        status.textContent = looksLikeMissingSql(error) ? PHASE5_NOTE : error.message;
+        return;
+      }
+      status.textContent = 'Advance saved.';
+      e.currentTarget.reset(); load();
+    };
+    load();
+  }
+
+  async function employeeLedgerSection() {
+    const area = document.querySelector('#employee-ledger-area');
+    if (!area) return;
+    area.innerHTML = `
+      <div class="form-grid"><label>Employee
+        <select id="emp-ledger-select">${empOptions()}</select></label></div>
+      <div id="emp-ledger-body"><p class="muted">Employee select karein — advances aur payroll ka poora hisaab yahan.</p></div>`;
+    area.querySelector('#emp-ledger-select').onchange = async ev => {
+      const body = area.querySelector('#emp-ledger-body');
+      const empId = ev.target.value;
+      if (!empId) { body.innerHTML = ''; return; }
+      body.innerHTML = '<p class="muted">Loading…</p>';
+      const [advRes, itemsRes, runsRes] = await Promise.all([
+        db.from('skyora_employee_advances').select('*').eq('employee_id', empId).limit(500),
+        db.from('skyora_payroll_items').select('*').eq('employee_id', empId).limit(500),
+        db.from('skyora_payroll_runs').select('id, payroll_month').limit(500)
+      ]);
+      if (!document.querySelector('#emp-ledger-body')) return;
+      const runMap = new Map((runsRes.data || []).map(r => [r.id, r.payroll_month]));
+      const entries = [];
+      (advRes.data || []).forEach(a => entries.push({
+        date: a.advance_date, desc: 'Advance diya' + (a.reference ? ' (' + a.reference + ')' : ''),
+        debit: Number(a.amount || 0), credit: 0
+      }));
+      (itemsRes.data || []).forEach(x => {
+        const month = String(runMap.get(x.run_id) || x.created_at || '').slice(0, 10);
+        const net = Number(x.net_pay ?? x.net_salary ?? 0);
+        entries.push({ date: month, desc: 'Payroll ' + month.slice(0, 7) +
+          (x.payslip_no ? ' (' + x.payslip_no + ')' : '') + (x.paid_date ? ' — paid ' + x.paid_date : ' — unpaid'),
+          debit: 0, credit: net });
+        if (Number(x.advance_recovery || 0) > 0) entries.push({
+          date: month, desc: 'Advance recovery (salary se)', debit: 0,
+          credit: Number(x.advance_recovery) });
+      });
+      entries.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+      const note = advRes.error && looksLikeMissingSql(advRes.error) ? phase5NoteHtml() : '';
+      let running = 0;
+      const rows = entries.map(en => { running += en.debit - en.credit; return { ...en, running }; });
+      body.innerHTML = note + (rows.length
+        ? `<div class="toolbar no-print"><button class="secondary" id="emp-ledger-csv">Export CSV</button></div>
+          <div class="table-wrap"><table>
+          <thead><tr><th>Date</th><th>Description</th><th>Advance (Dr)</th><th>Payroll/Recovery (Cr)</th><th>Balance</th></tr></thead>
+          <tbody>${rows.map(r => `<tr><td>${esc(fmtDate(r.date))}</td><td>${esc(r.desc)}</td>
+            <td>${r.debit ? esc(fmtPKR(r.debit)) : '—'}</td>
+            <td>${r.credit ? esc(fmtPKR(r.credit)) : '—'}</td>
+            <td>${esc(fmtPKR(r.running))}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state">Is employee ki koi advance/payroll entry nahi.</div>');
+      const csv = body.querySelector('#emp-ledger-csv');
+      if (csv) csv.onclick = () => downloadCsv('skyora-employee-ledger.csv',
+        ['Date','Description','Debit','Credit','Balance'],
+        rows.map(r => [r.date, r.desc, r.debit, r.credit, r.running]));
+    };
+  }
+
   // ---- Monthly service report --------------------------------------------
   // CEO: full incl. cost/margin/receipts. Accounts: count + sales only.
   // Sales: own sales only (RPC must scope server-side). Margin CEO only.
+
   function reportsWorkspace() {
+    const tabs = [
+      ['service', isSales() ? 'My Sales Report' : 'Service Report'],
+      ...(!isSales() ? [['aging', 'Receivables Aging'], ['payables', 'Payables Due'],
+        ['cashflow', 'Cashflow Forecast']] : []),
+      ...(isCeo() ? [['budget', 'Budget vs Actual'], ['approvals', 'Approvals'],
+        ['audit', 'Audit Log'], ['backup', 'Backup / Export']] : [])
+    ];
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="workspace-head">
           <div>
             <span class="eyebrow">REPORTS</span>
-            <h2>Monthly Service Report</h2>
-            <p class="muted">${isSales() ? 'Aapki apni monthly sales, service ke hisaab se.'
-              : 'Month-wise bookings aur sales, service ke hisaab se.'}</p>
+            <h2>Reports</h2>
+            <p class="muted">${isSales() ? 'Aapki apni sales, service ke hisaab se, date range ke saath.'
+              : 'Har report date range, A4 print aur CSV export ke saath.'}</p>
           </div>
           <span class="currency-tag">PKR</span>
         </div>
-        <div class="form-grid">
-          <label>Month<input id="report-month" type="month" value="${thisMonth()}"></label>
-          <label>&nbsp;<button class="primary" id="load-report" type="button">Load report</button></label>
+        <div class="report-grid">
+          ${tabs.map(([id, label]) =>
+            `<button class="report-button" data-report="${id}">${esc(label)} <span>→</span></button>`).join('')}
         </div>
         <div id="report-area"><p class="muted">Loading report…</p></div>
       </section>`;
-
-    document.querySelector('#load-report').onclick = () => loadMonthlyReport();
-    loadMonthlyReport();
+    const area = () => document.querySelector('#report-area');
+    const open = id => {
+      if (id === 'service') return serviceReportView();
+      if (id === 'aging') return agingView(area());
+      if (id === 'payables') return payablesDueView(area());
+      if (id === 'cashflow') return cashflowView(area());
+      if (id === 'budget') return budgetView(area());
+      if (id === 'approvals') return approvalsView(area());
+      if (id === 'audit') return auditLogView(area());
+      if (id === 'backup') return backupView(area());
+    };
+    document.querySelectorAll('[data-report]').forEach(b => { b.onclick = () => open(b.dataset.report); });
+    serviceReportView();
   }
 
-  async function loadMonthlyReport() {
+  function serviceReportView() {
     const area = document.querySelector('#report-area');
     if (!area) return;
-    const month = document.querySelector('#report-month')?.value || thisMonth();
+    area.innerHTML = `<h3>${isSales() ? 'My Sales' : 'Service'} Report</h3>
+      ${dateRangeHtml('service-report')}<div id="service-report-body"><p class="muted">Loading…</p></div>`;
+    const getRange = bindDateRange(area, 'service-report', () => loadMonthlyReport(getRange()));
+    loadMonthlyReport(getRange());
+  }
+
+
+  async function loadMonthlyReport(range) {
+    const area = document.querySelector('#service-report-body') || document.querySelector('#report-area');
+    if (!area) return;
+    range = range || presetRange('month');
+    range.label = range.label || rangeLabel(range);
     area.innerHTML = '<p class="muted">Loading report…</p>';
-
-    const { data, error } = await db.rpc('skyora_monthly_service_report', {
-      p_month: month + '-01'
-    });
-
+    const { data, error, usedFallback } = await rpcWithFallback(
+      'skyora_service_report_range', { p_from: range.from, p_to: range.to },
+      async () => db.rpc('skyora_monthly_service_report', { p_month: range.from.slice(0, 7) + '-01' }));
     if (!document.querySelector('#report-area')) return;
     if (error) {
       area.innerHTML = `<div class="notice error">${looksLikeMissingSql(error)
         ? esc(SQL_MISSING) : esc(error.message)}</div>`;
       return;
     }
-
-    const rows = Array.isArray(data) ? data : (data ? [data] : []);
+    const rows = (Array.isArray(data) ? data : (data ? [data] : [])).map(r => ({
+      service_type: r.service_type,
+      bookings_count: Number(r.bookings_count ?? r.count ?? r.bookings ?? 0),
+      sales_total: Number(r.sales_total ?? r.sales ?? r.total_sales ?? 0),
+      cost_total: Number(r.cost_total ?? r.cost ?? r.total_cost ?? 0),
+      margin_total: Number(r.margin_total ?? r.margin ?? 0),
+      receipts_total: Number(r.receipts_total ?? r.receipts ?? 0)
+    }));
     const byType = {};
     rows.forEach(r => { byType[r.service_type] = r; });
     const blank = { bookings_count: 0, sales_total: 0, cost_total: 0, margin_total: 0, receipts_total: 0 };
     const get = t => byType[t] || blank;
     const sum = types => types.reduce((acc, t) => {
       const r = get(t);
-      acc.bookings_count += Number(r.bookings_count || 0);
-      acc.sales_total += Number(r.sales_total || 0);
-      acc.cost_total += Number(r.cost_total || 0);
-      acc.margin_total += Number(r.margin_total || 0);
-      acc.receipts_total += Number(r.receipts_total || 0);
+      acc.bookings_count += r.bookings_count; acc.sales_total += r.sales_total;
+      acc.cost_total += r.cost_total; acc.margin_total += r.margin_total;
+      acc.receipts_total += r.receipts_total;
       return acc;
     }, { ...blank });
-
+    const showMargin = hasPerm('margin_report');
     const line = (label, r, cls = '') => `<tr class="${cls}">
-      <td>${esc(label)}</td>
-      <td>${esc(r.bookings_count ?? 0)}</td>
+      <td>${esc(label)}</td><td>${esc(r.bookings_count)}</td>
       <td>${esc(fmtPKR(r.sales_total))}</td>
-      ${isCeo() ? `<td>${esc(fmtPKR(r.cost_total))}</td><td>${esc(fmtPKR(r.margin_total))}</td><td>${esc(fmtPKR(r.receipts_total))}</td>` : ''}
+      ${showMargin ? `<td>${esc(fmtPKR(r.cost_total))}</td><td>${esc(fmtPKR(r.margin_total))}</td><td>${esc(fmtPKR(r.receipts_total))}</td>` : ''}
     </tr>`;
-
     const all = SERVICE_TYPES.map(([v]) => v);
-    area.innerHTML = `
-      <div class="toolbar"><span class="muted">Month: ${esc(fmtMonth(month))}</span>
+    area.innerHTML = (usedFallback ? phase5NoteHtml() : '') + `
+      <div class="toolbar no-print"><span class="muted">Period: ${esc(range.label)}${usedFallback ? ' (purani report: sirf pehla month)' : ''}</span>
         <button class="secondary" id="report-csv" type="button">Export CSV</button>
-        <button class="secondary" id="report-print" type="button">🖨 Print report</button></div>
+        <button class="secondary" id="report-print" type="button">🖨 Print report (A4)</button></div>
       <div class="table-wrap"><table>
         <thead><tr>
           <th>Service</th><th>Bookings</th><th>Sales</th>
-          ${isCeo() ? '<th>Supplier cost</th><th>Margin</th><th>Receipts</th>' : ''}
+          ${showMargin ? '<th>Supplier cost</th><th>Margin</th><th>Receipts</th>' : ''}
         </tr></thead>
         <tbody>
           ${line('Tickets', sum(['ticket_local', 'ticket_international']), 'report-group')}
-          ${line('— Local tickets', get('ticket_local'), 'report-sub')}
-          ${line('— International tickets', get('ticket_international'), 'report-sub')}
-          ${line('Umrah', get('umrah'), 'report-group')}
+          ${line('— Local tickets (4010)', get('ticket_local'), 'report-sub')}
+          ${line('— International tickets (4020)', get('ticket_international'), 'report-sub')}
+          ${line('Umrah (4030)', get('umrah'), 'report-group')}
           ${line('Tours', sum(['tour_local', 'tour_international']), 'report-group')}
-          ${line('— Local tours', get('tour_local'), 'report-sub')}
-          ${line('— International tours', get('tour_international'), 'report-sub')}
-          ${line('Visa', get('visa'), 'report-group')}
-          ${line('Corporate', get('corporate'), 'report-group')}
+          ${line('— Local tours (4040)', get('tour_local'), 'report-sub')}
+          ${line('— International tours (4050)', get('tour_international'), 'report-sub')}
+          ${line('Visa (4060)', get('visa'), 'report-group')}
+          ${line('Corporate (4070)', get('corporate'), 'report-group')}
           ${line('TOTAL', sum(all), 'report-total')}
         </tbody>
       </table></div>`;
     area.querySelector('#report-print').onclick = () =>
-      printReport('Monthly Service Report — ' + fmtMonth(month),
-        area.querySelector('.table-wrap')?.outerHTML || '');
+      printReport('Service Report', area.querySelector('.table-wrap')?.outerHTML || '', range.label);
     area.querySelector('#report-csv').onclick = () => downloadCsv(
-      `skyora-monthly-report-${month}.csv`,
-      ['Service', 'Bookings', 'Sales', ...(isCeo() ? ['Supplier cost', 'Margin', 'Receipts'] : [])],
+      `skyora-service-report-${range.from}-to-${range.to}.csv`,
+      ['Service', 'Bookings', 'Sales', ...(showMargin ? ['Supplier cost', 'Margin', 'Receipts'] : [])],
       SERVICE_TYPES.map(([v, label]) => {
         const r = get(v);
         return [label, r.bookings_count, r.sales_total,
-          ...(isCeo() ? [r.cost_total, r.margin_total, r.receipts_total] : [])];
+          ...(showMargin ? [r.cost_total, r.margin_total, r.receipts_total] : [])];
       }));
   }
 
   // ---- Generic read-only table (finance reports) -------------------------
-  function renderTable(area, title, rows) {
-    if (!rows.length) {
+
+  function renderTable(area, title, rows, opts = {}) {
+    if (!rows || !rows.length) {
       area.innerHTML = `<div class="empty-state"><h3>${esc(title)}</h3>No records to display yet.</div>`;
       return;
     }
-
     const cols = Object.keys(rows[0]);
-    const moneyCol = c => /amount|balance|debit|credit|total|price|cost|margin|salary/i.test(c);
-
+    const moneyCol = c => /amount|balance|debit|credit|total|price|cost|margin|salary|receivable|payable|budget|actual|variance|outstanding|due_amount/i.test(c);
+    const cell = (r, c) => r[c] === null || r[c] === undefined ? '—'
+      : (moneyCol(c) && !Number.isNaN(Number(r[c])) && r[c] !== '' ? fmtPKR(r[c]) : String(r[c]));
+    const overdue = r => {
+      const d = r.due_date || r.supplier_due_date;
+      return d && String(d).slice(0, 10) < today() && Number(r.balance ?? r.amount ?? r.due_amount ?? 1) > 0;
+    };
     area.innerHTML = `
       <h3>${esc(title)}</h3>
+      ${opts.note ? `<p class="muted">${esc(opts.note)}</p>` : ''}
+      <div class="toolbar no-print">
+        <button class="secondary" data-generic-csv type="button">Export CSV</button>
+        <button class="secondary" data-generic-print type="button">🖨 Print (A4)</button>
+      </div>
       <div class="table-wrap">
         <table>
           <thead><tr>${cols.map(c => `<th>${esc(c.replaceAll('_', ' '))}</th>`).join('')}</tr></thead>
           <tbody>
-            ${rows.map(r => `
-              <tr>
-                ${cols.map(c => `<td>${r[c] === null || r[c] === undefined
-                  ? '—'
-                  : (moneyCol(c) && !Number.isNaN(Number(r[c])) && r[c] !== ''
-                      ? esc(fmtPKR(r[c]))
-                      : esc(r[c]))}</td>`).join('')}
-              </tr>
-            `).join('')}
+            ${rows.map(r => `<tr class="${overdue(r) ? 'overdue-row' : ''}">
+              ${cols.map(c => `<td>${esc(cell(r, c))}</td>`).join('')}
+            </tr>`).join('')}
           </tbody>
         </table>
       </div>`;
+    area.querySelector('[data-generic-csv]').onclick = () => downloadCsv(
+      'skyora-' + title.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '.csv',
+      cols, rows.map(r => cols.map(c => r[c] ?? '')));
+    area.querySelector('[data-generic-print]').onclick = () =>
+      printReport(title, area.querySelector('.table-wrap')?.outerHTML || '', currentRangeLabel);
   }
 
+
+  // ---- CFO reports: aging / payables / cashflow / budget / audit --------
+  async function agingView(area) {
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading receivables aging…</p>';
+    const { data, error, usedFallback } = await rpcWithFallback('skyora_aging', {},
+      async () => {
+        // Fallback: unpaid invoice balances (bucket ke baghair)
+        const { data: inv, error: e2 } = await db.from('skyora_invoice_balances')
+          .select('*').gt('balance', 0).limit(500);
+        if (e2) return { data: null, error: e2 };
+        return { data: (inv || []).filter(i => i.status !== 'cancelled'), error: null };
+      });
+    if (error) { area.innerHTML = `<div class="notice error">${esc(error.message)}</div>`; return; }
+    const rows = Array.isArray(data) ? data : (data ? [data] : []);
+    renderTable(area, 'Receivables Aging (customer se lena)', rows,
+      { note: 'Buckets: 0–30 / 31–60 / 61–90 / 90+ din. Paisa kahan phansa hai, follow-up yahan se.' });
+    if (usedFallback) area.insertAdjacentHTML('afterbegin', phase5NoteHtml());
+  }
+
+  async function payablesDueView(area) {
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading payables due…</p>';
+    const { data, error, usedFallback } = await rpcWithFallback('skyora_payables_due', {},
+      async () => {
+        const { data: bk, error: e2 } = await db.from('skyora_bookings')
+          .select('booking_ref, supplier_id, supplier_cost, status, created_at')
+          .not('supplier_cost', 'is', null).neq('status', 'cancelled')
+          .order('created_at').limit(500);
+        if (e2) return { data: null, error: e2 };
+        await fetchParties();
+        return { data: (bk || []).map(b => ({
+          booking_ref: b.booking_ref, supplier: partyMap.get(b.supplier_id) || '—',
+          supplier_cost: b.supplier_cost, status: b.status, booked: String(b.created_at || '').slice(0, 10)
+        })), error: null };
+      });
+    if (error) { area.innerHTML = `<div class="notice error">${esc(error.message)}</div>`; return; }
+    const rows = Array.isArray(data) ? data : (data ? [data] : []);
+    renderTable(area, 'Payables Due (supplier ko dena)', rows,
+      { note: 'Due date ke hisaab se; overdue rows highlight hoti hain.' });
+    if (usedFallback) area.insertAdjacentHTML('afterbegin', phase5NoteHtml());
+  }
+
+  async function cashflowView(area) {
+    if (!area) return;
+    area.innerHTML = '<p class="muted">Loading cashflow forecast…</p>';
+    const { data, error, usedFallback } = await rpcWithFallback('skyora_cashflow_forecast', {}, null);
+    if (error) {
+      area.innerHTML = `<h3>Cashflow Forecast</h3>` +
+        (looksLikeMissingSql(error) ? phase5NoteHtml()
+          : `<div class="notice error">${esc(error.message)}</div>`);
+      return;
+    }
+    const rows = Array.isArray(data) ? data : (data ? [data] : []);
+    renderTable(area, 'Cashflow Forecast (30/60/90 din)', rows,
+      { note: 'Aane wale receipts aur jaane wale payments se cash ka andaza.' });
+    if (usedFallback) area.insertAdjacentHTML('afterbegin', phase5NoteHtml());
+  }
+
+  async function budgetView(area) {
+    if (!area || !isCeo()) return;
+    area.innerHTML = `<h3>Budget vs Actual</h3>
+      <form id="budget-entry" class="record-form">
+        <h3>Budget set karein (CEO)</h3>
+        <div class="form-grid">
+          <label>Month<input name="month" type="month" value="${thisMonth()}" required></label>
+          <label>Expense head<select name="account_code">${expenseHeadOptions('6020')}</select></label>
+          <label>Budget amount (PKR)<input name="amount" type="number" min="0" step="0.01" required></label>
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Save budget</button></div>
+        <p id="budget-status"></p>
+      </form>
+      <div class="form-grid"><label>Report month
+        <input id="budget-month" type="month" value="${thisMonth()}"></label></div>
+      <div id="budget-body"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const body = area.querySelector('#budget-body');
+      const month = area.querySelector('#budget-month').value || thisMonth();
+      body.innerHTML = '<p class="muted">Loading…</p>';
+      const { data, error, usedFallback } = await rpcWithFallback(
+        'skyora_budget_vs_actual', { p_month: month + '-01' },
+        async () => {
+          const { data: budgets, error: e2 } = await db.from('skyora_budgets')
+            .select('*').eq('month', month + '-01').limit(100);
+          return { data: budgets, error: e2 };
+        });
+      if (!document.querySelector('#budget-body')) return;
+      if (error) {
+        body.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+          : `<div class="notice error">${esc(error.message)}</div>`;
+        return;
+      }
+      const rows = Array.isArray(data) ? data : (data ? [data] : []);
+      renderTable(body, 'Budget vs Actual — ' + fmtMonth(month), rows,
+        { note: 'Variance = budget − actual. Zyada kharcha ho to farq negative dikhega.' });
+      if (usedFallback) body.insertAdjacentHTML('afterbegin', phase5NoteHtml());
+    };
+    area.querySelector('#budget-month').onchange = load;
+    area.querySelector('#budget-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = area.querySelector('#budget-status');
+      status.textContent = 'Saving…';
+      const payload = {
+        month: String(f.get('month')) + '-01',
+        account_code: String(f.get('account_code')),
+        amount: Number(f.get('amount') || 0)
+      };
+      let { error } = await db.from('skyora_budgets')
+        .upsert(payload, { onConflict: 'month,account_code' });
+      if (error && !looksLikeMissingSql(error)) {
+        ({ error } = await db.from('skyora_budgets').insert(payload));
+      }
+      if (error) {
+        status.textContent = looksLikeMissingSql(error) ? PHASE5_NOTE : error.message;
+        return;
+      }
+      status.textContent = 'Budget saved.';
+      area.querySelector('#budget-month').value = String(f.get('month'));
+      load();
+    };
+    load();
+  }
+
+  async function auditLogView(area) {
+    if (!area || !isCeo()) return;
+    area.innerHTML = '<p class="muted">Loading audit log…</p>';
+    const { data, error } = await db.from('skyora_audit_log')
+      .select('*').order('created_at', { ascending: false }).limit(300);
+    if (error) {
+      area.innerHTML = '<h3>Audit Log</h3>' + (looksLikeMissingSql(error)
+        ? phase5NoteHtml() : `<div class="notice error">${esc(error.message)}</div>`);
+      return;
+    }
+    renderTable(area, 'Audit Log (kis ne, kab, kya change kiya)', data || []);
+  }
+
+  async function approvalsView(area) {
+    if (!area || !isCeo()) return;
+    area.innerHTML = '<p class="muted">Loading approvals…</p>';
+    const load = async () => {
+      const { data, error } = await db.from('skyora_approvals')
+        .select('*').order('created_at', { ascending: false }).limit(300);
+      if (error) {
+        area.innerHTML = '<h3>Approvals</h3>' + (looksLikeMissingSql(error)
+          ? phase5NoteHtml() : `<div class="notice error">${esc(error.message)}</div>`);
+        return;
+      }
+      const rows = data || [];
+      area.innerHTML = `<h3>Approvals (CEO decision)</h3>
+        <p class="muted">Approval limit se upar ki entries yahan aati hain. Approve/reject karne se asal record bhi update hota hai jahan mumkin ho.</p>` +
+        (rows.length ? `<div class="toolbar no-print"><button class="secondary" id="approvals-csv">Export CSV</button></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Entity</th><th>Entity ID</th><th>Amount</th><th>Reason</th><th>Status</th><th>Requested</th><th>Decision</th></tr></thead>
+          <tbody>${rows.map((r, i) => `<tr>
+            <td>${esc(r.entity_type || '—')}</td><td>${esc(r.entity_id || '—')}</td>
+            <td>${r.amount !== null && r.amount !== undefined ? esc(fmtPKR(r.amount)) : '—'}</td>
+            <td>${esc(r.reason || '—')}</td>
+            <td><span class="status-pill">${esc(r.status || 'pending')}</span></td>
+            <td>${esc(fmtDate(r.created_at))}</td>
+            <td class="row-actions">${(r.status || 'pending') === 'pending'
+              ? `<button class="secondary" data-approve="${i}">Approve</button>
+                 <button class="secondary danger" data-reject="${i}">Reject</button>` : '—'}</td>
+          </tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state">Koi approval pending nahi.</div>');
+      const csv = area.querySelector('#approvals-csv');
+      if (csv) csv.onclick = () => downloadCsv('skyora-approvals.csv',
+        ['Entity','Entity ID','Amount','Reason','Status','Created'],
+        rows.map(r => [r.entity_type, r.entity_id, r.amount, r.reason || '', r.status, r.created_at || '']));
+      const decide = async (row, decision) => {
+        if (!confirm(`Is approval ko ${decision} karein?`)) return;
+        const { error: e2 } = await db.from('skyora_approvals')
+          .update({ status: decision }).eq('id', row.id);
+        if (e2) { setStatus(e2.message, true); return; }
+        // Asal record par bhi approval_status lagayein jahan column ho.
+        const tableMap = {
+          booking: 'skyora_bookings', sale: 'skyora_bookings',
+          payment: 'skyora_payments', expense: 'skyora_expenses',
+          payroll: 'skyora_payroll_runs', payroll_run: 'skyora_payroll_runs'
+        };
+        const table = tableMap[String(row.entity_type || '').toLowerCase()];
+        if (table && row.entity_id) {
+          try {
+            await db.from(table).update({ approval_status: decision }).eq('id', row.entity_id);
+          } catch (_e) { /* column na ho to approval record hi kaafi hai */ }
+        }
+        if (String(row.entity_type || '').toLowerCase() === 'leave' && row.entity_id) {
+          try {
+            await db.from('skyora_leave_requests').update({ status: decision }).eq('id', row.entity_id);
+          } catch (_e) { /* ignore */ }
+        }
+        setStatus('Approval ' + decision + ' ho gaya.');
+        load();
+      };
+      area.querySelectorAll('[data-approve]').forEach(b =>
+        b.onclick = () => decide(rows[Number(b.dataset.approve)], 'approved'));
+      area.querySelectorAll('[data-reject]').forEach(b =>
+        b.onclick = () => decide(rows[Number(b.dataset.reject)], 'rejected'));
+    };
+    load();
+  }
+
+  function backupView(area) {
+    if (!area || !isCeo()) return;
+    const TABLES = [
+      'skyora_parties', 'skyora_bookings', 'skyora_invoices', 'skyora_payments',
+      'skyora_expenses', 'skyora_financial_accounts', 'skyora_employees',
+      'skyora_payroll_runs', 'skyora_payroll_items', 'skyora_chart_of_accounts',
+      'skyora_journal_entries', 'skyora_journal_lines',
+      'skyora_attendance', 'skyora_leave_requests', 'skyora_employee_advances',
+      'skyora_budgets', 'skyora_audit_log', 'skyora_approvals'
+    ];
+    area.innerHTML = `<h3>Backup / Export (CEO)</h3>
+      <p class="muted">Har main table ki CSV download hogi — data kabhi ek jagah phansa na rahe.
+      Cost/margin/salary sirf CEO ki file mein jata hai, is liye ye sirf CEO ko milta hai.
+      Browser multiple downloads ki ijazat maang sakta hai — Allow karein.</p>
+      <div class="toolbar"><button class="primary" id="backup-all" type="button">Download all tables (CSV)</button></div>
+      <div id="backup-status"></div>`;
+    area.querySelector('#backup-all').onclick = async () => {
+      const status = area.querySelector('#backup-status');
+      const done = [], failed = [];
+      for (const table of TABLES) {
+        status.innerHTML = `<p class="muted">Exporting ${esc(table)}… (${done.length + failed.length + 1}/${TABLES.length})</p>`;
+        try {
+          const { data, error } = await db.from(table).select('*').limit(10000);
+          if (error) { failed.push(table); continue; }
+          const rows = data || [];
+          const cols = rows.length ? Object.keys(rows[0]) : ['(empty)'];
+          downloadCsv(`skyora-backup-${table.replace('skyora_', '')}-${today()}.csv`,
+            cols, rows.map(r => cols.map(c => {
+              const v = r[c];
+              return v !== null && typeof v === 'object' ? JSON.stringify(v) : (v ?? '');
+            })));
+          done.push(`${table} (${rows.length})`);
+        } catch (_e) { failed.push(table); }
+        await new Promise(r => setTimeout(r, 350)); // browser download throttle
+      }
+      status.innerHTML = `<div class="notice">
+        <b>Backup complete:</b> ${done.length} tables download huin.<br>${esc(done.join(' · '))}
+        ${failed.length ? `<br><span class="error">Nahi huin (table abhi nahi / access nahi): ${esc(failed.join(', '))}</span>` : ''}
+      </div>`;
+    };
+  }
 
   // ---- WhatsApp click-to-chat (free, no API) ------------------------------
   // wa.me link khulta hai, message pehle se likha hota hai, bhejna user khud
@@ -2651,9 +3750,9 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     if (!unpaid.length && !pending && !missingCost) lines.push('Sab saaf hai — koi pending follow-up nahi. 👍');
     area.innerHTML = `<div class="assistant-lines">${lines.map(l => `<p>${l}</p>`).join('')}</div>
       <div class="toolbar quick-actions">
-        <button class="secondary" data-assist="bookings">Bookings dekhein</button>
+        <button class="secondary" data-assist="bookings">Sales dekhein</button>
         <button class="secondary" data-assist="whatsapp">WhatsApp reminder</button>
-        <button class="secondary" data-assist="reports">Monthly report</button>
+        <button class="secondary" data-assist="reports">Reports</button>
         <button class="secondary" data-assist="finance">Finance</button>
       </div>`;
     area.querySelectorAll('[data-assist]').forEach(b => {
@@ -2663,14 +3762,22 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
   // ---- Users & Roles (CEO only) ------------------------------------------
   // Auth account Supabase Dashboard se banta hai; role yahan set hota hai.
+
   async function usersWorkspace() {
     document.querySelector('#content').innerHTML = `
       <section class="panel workspace">
         <div class="workspace-head"><div>
-          <span class="eyebrow">SECURITY</span><h2>Users &amp; Roles</h2>
-          <p class="muted">Naya employee account Supabase Dashboard → Authentication → Users → Add user se banayein, phir yahan us ka role set karein. Sales ko cost/margin kabhi nahi dikhega.</p>
+          <span class="eyebrow">SECURITY — CEO CONTROL</span><h2>Users &amp; Roles</h2>
+          <p class="muted">Naya employee account Supabase Dashboard → Authentication → Users → Add user se banayein, phir yahan role set karein.
+          Sales ko cost/margin kabhi nahi dikhega. Trial/GL/P&amp;L default sirf CEO — neeche se jis ko chahein permission dein.</p>
         </div></div>
         <div id="users-list"><p class="muted">Loading users…</p></div>
+        <h3>Permissions grant karein (CEO)</h3>
+        <div id="permissions-area"><p class="muted">Loading permissions…</p></div>
+        <h3>Approval limits (settings)</h3>
+        <div id="settings-area"><p class="muted">Loading settings…</p></div>
+        <h3>Period locks (month-end closing)</h3>
+        <div id="period-locks-area"><p class="muted">Loading period locks…</p></div>
       </section>`;
     const area = document.querySelector('#users-list');
     const { data, error } = await db.from('profiles')
@@ -2703,6 +3810,170 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
         setStatus('Role updated. Employee dobara login kare to naya access milega.');
       };
     });
+    permissionsSection(rows);
+    settingsSection();
+    periodLocksSection();
+  }
+
+  async function permissionsSection(users) {
+    const area = document.querySelector('#permissions-area');
+    if (!area) return;
+    const { data, error } = await db.from('skyora_user_permissions')
+      .select('user_id, permission').limit(1000);
+    if (!document.querySelector('#permissions-area')) return;
+    if (error) {
+      area.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+        : `<div class="notice error">${esc(error.message)}</div>`;
+      return;
+    }
+    const granted = new Map();
+    (data || []).forEach(r => {
+      if (!granted.has(r.user_id)) granted.set(r.user_id, new Set());
+      granted.get(r.user_id).add(r.permission);
+    });
+    const targets = users.filter(u => u.id !== currentUser.id && normalizeRole(u.role) !== 'ceo');
+    if (!targets.length) {
+      area.innerHTML = '<div class="empty-state">Permission dene ke liye pehle accounts/sales user banayein.</div>';
+      return;
+    }
+    area.innerHTML = targets.map(u => `
+      <form class="record-form" data-perm-form="${esc(u.id)}">
+        <h3>${esc(u.full_name || u.email || 'User')} <span class="status-pill">${esc(u.role)}</span></h3>
+        <div class="perm-grid">
+          ${PERMISSIONS.map(([key, label]) => `
+            <label class="perm-item"><input type="checkbox" name="perm" value="${esc(key)}"
+              ${granted.get(u.id)?.has(key) ? 'checked' : ''}> ${esc(label)}</label>`).join('')}
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Save permissions</button></div>
+        <p class="perm-status muted"></p>
+      </form>`).join('');
+    area.querySelectorAll('[data-perm-form]').forEach(form => {
+      form.onsubmit = async e => {
+        e.preventDefault();
+        const userId = form.dataset.permForm;
+        const status = form.querySelector('.perm-status');
+        const selected = [...form.querySelectorAll('input[name=perm]:checked')].map(i => i.value);
+        status.textContent = 'Saving…';
+        const del = await db.from('skyora_user_permissions').delete().eq('user_id', userId);
+        if (del.error) { status.textContent = del.error.message; return; }
+        if (selected.length) {
+          const ins = await db.from('skyora_user_permissions')
+            .insert(selected.map(permission => ({ user_id: userId, permission })));
+          if (ins.error) { status.textContent = ins.error.message; return; }
+        }
+        status.textContent = selected.length
+          ? `Permissions save ho gayin: ${selected.join(', ')}. User dobara login kare to asar hoga.`
+          : 'Saari permissions wapas le li gayin (CEO-only default).';
+        setStatus('Permissions updated.');
+      };
+    });
+  }
+
+  const APPROVAL_SETTINGS = [
+    ['approval_limit_supplier_payment', 'Supplier payment approval limit (PKR)'],
+    ['approval_limit_expense', 'Expense approval limit (PKR)'],
+    ['approval_limit_discount', 'Discount approval limit (PKR)'],
+    ['approval_limit_refund', 'Refund approval limit (PKR)']
+  ];
+  async function settingsSection() {
+    const area = document.querySelector('#settings-area');
+    if (!area) return;
+    const { data, error } = await db.from('skyora_settings').select('key, value').limit(200);
+    if (!document.querySelector('#settings-area')) return;
+    if (error) {
+      area.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+        : `<div class="notice error">${esc(error.message)}</div>`;
+      return;
+    }
+    const values = new Map((data || []).map(r => [r.key, r.value]));
+    area.innerHTML = `
+      <form id="settings-entry" class="record-form">
+        <p class="muted">Is amount se upar ki entry CEO approval ke baghair post nahi hogi (0 / khali = limit nahi).</p>
+        <div class="form-grid">
+          ${APPROVAL_SETTINGS.map(([key, label]) => `
+            <label>${esc(label)}<input name="${esc(key)}" type="number" min="0" step="0.01"
+              value="${esc(values.get(key) ?? '')}" placeholder="e.g. 50000"></label>`).join('')}
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Save approval limits</button></div>
+        <p id="settings-status"></p>
+      </form>`;
+    area.querySelector('#settings-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = area.querySelector('#settings-status');
+      status.textContent = 'Saving…';
+      for (const [key] of APPROVAL_SETTINGS) {
+        const raw = String(f.get(key) || '').trim();
+        const { error: e2 } = await db.from('skyora_settings')
+          .upsert({ key, value: raw === '' ? '0' : raw }, { onConflict: 'key' });
+        if (e2) {
+          status.textContent = looksLikeMissingSql(e2) ? PHASE5_NOTE : e2.message;
+          return;
+        }
+      }
+      status.textContent = 'Approval limits save ho gayin.';
+      setStatus('Settings updated.');
+    };
+  }
+
+  async function periodLocksSection() {
+    const area = document.querySelector('#period-locks-area');
+    if (!area) return;
+    area.innerHTML = `
+      <form id="period-lock-entry" class="record-form">
+        <p class="muted">Month lock hone ke baad us month ki entry sirf CEO unlock karke hogi. Year-end: 31 December 2026.</p>
+        <div class="form-grid">
+          <label>Month to lock<input name="period_month" type="month" value="${thisMonth()}" required></label>
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Lock month</button></div>
+        <p id="period-lock-status"></p>
+      </form>
+      <div id="period-lock-list"><p class="muted">Loading…</p></div>`;
+    const load = async () => {
+      const list = area.querySelector('#period-lock-list');
+      const { data, error } = await db.from('skyora_period_locks')
+        .select('*').order('period_month', { ascending: false }).limit(100);
+      if (!document.querySelector('#period-lock-list')) return;
+      if (error) {
+        list.innerHTML = looksLikeMissingSql(error) ? phase5NoteHtml()
+          : `<div class="notice error">${esc(error.message)}</div>`;
+        return;
+      }
+      const rows = data || [];
+      list.innerHTML = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Locked month</th><th>Locked at</th><th>Action</th></tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td>${esc(fmtMonth(String(r.period_month).slice(0, 7)))}</td>
+          <td>${esc(fmtDate(r.created_at || r.locked_at))}</td>
+          <td><button class="secondary danger" data-unlock="${esc(r.period_month)}">Unlock (CEO)</button></td>
+        </tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state">Koi month locked nahi hai.</div>';
+      list.querySelectorAll('[data-unlock]').forEach(btn => {
+        btn.onclick = async () => {
+          if (!confirm(`${btn.dataset.unlock} unlock karein? Us month mein entry dobara ho sakegi.`)) return;
+          const { error: e2 } = await db.from('skyora_period_locks')
+            .delete().eq('period_month', btn.dataset.unlock);
+          if (e2) { setStatus(e2.message, true); return; }
+          setStatus('Month unlocked.'); load();
+        };
+      });
+    };
+    area.querySelector('#period-lock-entry').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.currentTarget);
+      const status = area.querySelector('#period-lock-status');
+      const month = String(f.get('period_month')) + '-01';
+      if (!confirm(`${fmtMonth(month.slice(0, 7))} lock karein?`)) return;
+      status.textContent = 'Locking…';
+      const { error } = await db.from('skyora_period_locks').insert({ period_month: month });
+      if (error) {
+        status.textContent = looksLikeMissingSql(error) ? PHASE5_NOTE : error.message;
+        return;
+      }
+      status.textContent = 'Month locked.';
+      load();
+    };
+    load();
   }
 
   // ---- Bank/Cash reconciliation (CEO/accounts) ---------------------------
